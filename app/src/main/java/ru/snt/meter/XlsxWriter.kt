@@ -13,9 +13,15 @@ import java.util.zip.ZipOutputStream
  * без них Excel на ПК «ремонтирует» файл молча, а мобильные просмотрщики
  * показывают пустой лист.
  *
- * v34e: добавлена вставка JPEG-картинок (кропов показаний) в лист через
- * xl/media + xl/drawings. Сигнатура write расширена необязательным
- * параметром images — старые вызовы write(file, rows, widths) работают как раньше.
+ * v34e: вставка JPEG-картинок (кропов показаний) в лист через xl/media +
+ * xl/drawings. Сигнатура write расширена необязательным параметром images —
+ * старые вызовы write(file, rows, widths) работают как раньше.
+ *
+ * v35: картинки вставляются МИНИАТЮРОЙ фиксированного размера, а высота
+ * строк с картинками подгоняется под миниатюру. Раньше кроп вставлялся в
+ * натуральную величину (до 720 px) и перекрывал 4–5 соседних строк — было
+ * непонятно, к какому участку относится фото, а сам снимок «уезжал» мимо
+ * своей строки. Теперь каждое фото сидит ровно в своей строке.
  */
 object XlsxWriter {
 
@@ -24,7 +30,36 @@ object XlsxWriter {
 
     private const val EMU_PER_PX = 9525
 
+    // Миниатюра на листе: не крупнее этого размера (пропорции сохраняются)
+    private const val MAX_IMG_W = 110
+    private const val MAX_IMG_H = 80
+    // Высота строки с картинкой: пиксели в пункты (1 px = 0.75 pt) + запас
+    private const val IMG_ROW_PAD_PT = 6.0
+
     private val XML_DECL = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>"
+
+    /** Миниатюрный размер картинки с сохранением пропорций исходника. */
+    private fun scaledSize(img: Img): Pair<Int, Int> {
+        val k = minOf(
+            1f,
+            MAX_IMG_W.toFloat() / img.widthPx.coerceAtLeast(1),
+            MAX_IMG_H.toFloat() / img.heightPx.coerceAtLeast(1)
+        )
+        val w = (img.widthPx * k).toInt().coerceAtLeast(1)
+        val h = (img.heightPx * k).toInt().coerceAtLeast(1)
+        return w to h
+    }
+
+    /** Высоты строк (в пунктах), подогнанные под самую крупную картинку в строке. */
+    private fun rowHeightsFor(images: List<Img>): Map<Int, Double> {
+        val out = mutableMapOf<Int, Double>()
+        images.forEach { img ->
+            val h = scaledSize(img).second * 0.75 + IMG_ROW_PAD_PT
+            val cur = out[img.row] ?: 0.0
+            if (h > cur) out[img.row] = h
+        }
+        return out
+    }
 
     private fun contentTypeXml(withImages: Boolean): String {
         val sb = StringBuilder(XML_DECL)
@@ -107,7 +142,7 @@ object XlsxWriter {
                 xmlPart("xl/drawings/_rels/drawing1.xml.rels", drawingRelsXml(images))
                 xmlPart("xl/worksheets/_rels/sheet1.xml.rels", RELS_SHEET)
             }
-            xmlPart("xl/worksheets/sheet1.xml", sheetXml(rows, widths, images.isNotEmpty()))
+            xmlPart("xl/worksheets/sheet1.xml", sheetXml(rows, widths, images.isNotEmpty(), rowHeightsFor(images)))
         }
     }
 
@@ -117,11 +152,12 @@ object XlsxWriter {
         sb.append("xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\" ")
         sb.append("xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\">")
         images.forEachIndexed { i, img ->
-            val cx = (img.widthPx * EMU_PER_PX).toString()
-            val cy = (img.heightPx * EMU_PER_PX).toString()
+            val (w, h) = scaledSize(img)
+            val cx = (w * EMU_PER_PX).toString()
+            val cy = (h * EMU_PER_PX).toString()
             sb.append("<xdr:oneCellAnchor>")
             sb.append("<xdr:from><xdr:col>").append(img.col).append("</xdr:col><xdr:colOff>19050</xdr:colOff>")
-            sb.append("<xdr:row>").append(img.row).append("</xdr:row><xdr:rowOff>9525</xdr:rowOff></xdr:from>")
+            sb.append("<xdr:row>").append(img.row).append("</xdr:row><xdr:rowOff>19050</xdr:rowOff></xdr:from>")
             sb.append("<xdr:ext cx=\"").append(cx).append("\" cy=\"").append(cy).append("\"/>")
             sb.append("<xdr:pic>")
             sb.append("<xdr:nvPicPr><xdr:cNvPr id=\"").append(i + 2)
@@ -164,7 +200,12 @@ object XlsxWriter {
         return sb.toString()
     }
 
-    private fun sheetXml(rows: List<List<Any?>>, widths: List<Double>, withDrawing: Boolean): String {
+    private fun sheetXml(
+        rows: List<List<Any?>>,
+        widths: List<Double>,
+        withDrawing: Boolean,
+        rowHeights: Map<Int, Double> = emptyMap()
+    ): String {
         val sb = StringBuilder(XML_DECL)
         sb.append("<worksheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" ")
         sb.append("xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\">")
@@ -178,7 +219,12 @@ object XlsxWriter {
         }
         sb.append("<sheetData>")
         rows.forEachIndexed { r, row ->
-            sb.append("<row r=\"").append(r + 1).append("\">")
+            sb.append("<row r=\"").append(r + 1).append("\"")
+            rowHeights[r]?.let { h ->
+                // ht в пунктах; картинка в строке видна целиком, без наезда на соседние
+                sb.append(" ht=\"").append(h).append("\" customHeight=\"1\"")
+            }
+            sb.append(">")
             row.forEachIndexed { c, v ->
                 if (v == null) return@forEachIndexed
                 val ref = colName(c) + (r + 1)
