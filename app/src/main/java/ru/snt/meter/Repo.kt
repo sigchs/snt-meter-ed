@@ -130,20 +130,53 @@ object Repo {
     /** Уменьшенный JPEG кропа; имя содержит "_crop." — по нему журнал и Excel отличают кропы. */
     private fun saveCropBitmap(dir: File, id: Long, i: Int, bmp: android.graphics.Bitmap): String? =
         runCatching {
+            // подрезка до зоны цифр: детектор запускается уже на обрезанном кадре и сжимает
+            // кроп, если зона показаний занимает заметно меньше кадра (убирает поля и надписи)
+            val tight = tightenToDigits(bmp)
             val maxSide = 720
-            val k = maxSide.toFloat() / maxOf(bmp.width, bmp.height, 1)
+            val k = maxSide.toFloat() / maxOf(tight.width, tight.height, 1)
             val scaled = if (k < 1f) android.graphics.Bitmap.createScaledBitmap(
-                bmp,
-                (bmp.width * k).roundToInt().coerceAtLeast(1),
-                (bmp.height * k).roundToInt().coerceAtLeast(1),
+                tight,
+                (tight.width * k).roundToInt().coerceAtLeast(1),
+                (tight.height * k).roundToInt().coerceAtLeast(1),
                 true
-            ) else bmp
+            ) else tight
             val name = "${id}_${i}_crop.jpg"
             FileOutputStream(File(dir, name)).use { out ->
                 scaled.compress(android.graphics.Bitmap.CompressFormat.JPEG, 85, out)
             }
             name
         }.getOrNull()
+
+    /**
+     * Подрезка кропа до зоны показаний. Автозона ищется на самом кропе; если найденная
+     * зона заметно меньше кадра — кроп сжимается до неё с небольшими полями.
+     * Защита от двух неверных срабатываний:
+     *  - резерв детектора «верхние 2/3 кадра» игнорируется (он расширил бы обрезку вслепую);
+     *  - зоны подозрительно малой площади не применяются.
+     */
+    private fun tightenToDigits(src: android.graphics.Bitmap): android.graphics.Bitmap =
+        runCatching {
+            val zone = kotlinx.coroutines.runBlocking { OcrEngine.detectZone(src) } ?: return src
+            val w = src.width
+            val h = src.height
+            val fallbackBottom = (h * 0.66f).roundToInt()
+            val isFallback = zone.left <= 0 && zone.top <= 0 &&
+                zone.right >= w - 1 && zone.bottom >= fallbackBottom - 1
+            if (isFallback) return src
+            val area = zone.width().toFloat() * zone.height().toFloat()
+            if (area >= w * h * 0.92f) return src            // почти весь кроп — подрезать нечего
+            if (zone.width() < w * 0.35f) return src         // зона слишком узкая — недоверие
+            if (zone.height() < h * 0.25f) return src        // зона слишком низкая — недоверие
+            val mx = (zone.width() * 0.06f).roundToInt().coerceAtLeast(3)
+            val my = (zone.height() * 0.12f).roundToInt().coerceAtLeast(3)
+            val l = (zone.left - mx).coerceAtLeast(0)
+            val t = (zone.top - my).coerceAtLeast(0)
+            val r = (zone.right + mx).coerceAtMost(w)
+            val b = (zone.bottom + my).coerceAtMost(h)
+            if (r - l < 20 || b - t < 12) return src
+            android.graphics.Bitmap.createBitmap(src, l, t, r - l, b - t)
+        }.getOrDefault(src)
 
     fun update(c: Context, r: Reading) {
         val all = readAll(c)
