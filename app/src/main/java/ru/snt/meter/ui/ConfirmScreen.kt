@@ -8,9 +8,11 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import ru.snt.meter.Session
 
 @Composable
@@ -110,6 +112,11 @@ fun ConfirmScreen(step: Int, onDone: (String) -> Unit, onCancel: () -> Unit) {
             onValueChange = { value = it.filter { c -> c.isDigit() }.take(6) },
             label = { Text(label) },
             singleLine = true,
+            textStyle = TextStyle(
+                fontSize = 30.sp,
+                fontWeight = FontWeight.Bold,
+                color = MaterialTheme.colorScheme.onSurface
+            ),
             keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
             supportingText = { Text("Целое число от 1 до 999999, без цифр после запятой") },
             isError = value.isNotEmpty() && !validReading,
