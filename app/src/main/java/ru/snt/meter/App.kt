@@ -4,6 +4,9 @@ import android.content.Context
 import android.widget.Toast
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.Column
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.TextButton
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.List as ListIcon
 import androidx.compose.material.icons.filled.Home
@@ -86,11 +89,14 @@ private fun AppBody() {
     LaunchedEffect(Unit) { Repo.cleanup(context) }
 
     /** Кроп по автозоне для снимка без экрана обрезки (ручной режим, страховка при сохранении). */
-    fun autoCropOf(file: java.io.File): android.graphics.Bitmap? = runCatching {
-        ImageUtils.decodeDownscaled(file)?.let { bmp ->
-            OcrEngine.detectZone(bmp)?.let { z -> ImageUtils.cropBitmap(bmp, z) } ?: bmp
+    suspend fun autoCropOf(file: java.io.File): android.graphics.Bitmap? =
+        withContext(Dispatchers.IO) {
+            runCatching {
+                ImageUtils.decodeDownscaled(file)?.let { bmp ->
+                    OcrEngine.detectZone(bmp)?.let { z -> ImageUtils.cropBitmap(bmp, z) } ?: bmp
+                }
+            }.getOrNull()
         }
-    }.getOrNull()
 
     fun saveReading(ctx: Context) {
         val steps = Session.results
@@ -189,21 +195,21 @@ private fun AppBody() {
         }
     }
     if (exitAsk) {
-        androidx.compose.material3.AlertDialog(
+        AlertDialog(
             onDismissRequest = { exitAsk = false },
             title = { Text("Выйти?") },
             text = { Text("Закрыть приложение?") },
             confirmButton = {
-                androidx.compose.material3.TextButton(onClick = { exitAsk = false
+                TextButton(onClick = { exitAsk = false
                     (context as? android.app.Activity)?.finish() }) { Text("Выйти") }
             },
-            dismissButton = { androidx.compose.material3.TextButton(onClick = { exitAsk = false }) { Text("Остаться") } }
+            dismissButton = { TextButton(onClick = { exitAsk = false }) { Text("Остаться") } }
         )
     }
 
     sumDiff?.let { d ->
         val lastIdx = Session.results.size - 1
-        androidx.compose.material3.AlertDialog(
+        AlertDialog(
             onDismissRequest = { sumDiff = null },
             title = { Text("Проверка суммы") },
             text = { Text("Т1 + Т2 = " + d.first + ", а в поле «Сумма» указано " + d.second +
