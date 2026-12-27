@@ -11,8 +11,8 @@ android {
         applicationId = "ru.snt.meter"
         minSdk = 26
         targetSdk = 34
-        versionCode = 31
-        versionName = "1.31"
+        versionCode = 33
+        versionName = "1.33"
     }
 
     buildTypes {
