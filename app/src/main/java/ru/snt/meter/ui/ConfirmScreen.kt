@@ -7,6 +7,7 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
@@ -42,6 +43,16 @@ fun ConfirmScreen(step: Int, onDone: (String) -> Unit, onCancel: () -> Unit) {
     // допустимы только целые числа от 1 до 999999
     val validReading = value.isNotEmpty() &&
             (value.toLongOrNull() ?: 0L) in 1L..ru.snt.meter.OcrEngine.MAX_READING
+
+    // ==== Палитра поля ввода ====
+    // Фон поля — глубокий тёмно-фиолетовый, темнее карточек вариантов
+    // (primaryContainer), чтобы поле не сливалось с ними.
+    val fieldBg = Color(0xFF1E1930)
+    val fieldText = Color(0xFFF5F2FB)
+    val fieldAccent = Color(0xFFB39DDB)
+    val fieldBorderIdle = Color(0xFF6B6280)
+    val hintColor = Color(0xFF9A91AC)
+    val supportColor = Color(0xFF5F566E)
 
     Column(
         modifier = Modifier.fillMaxSize().padding(16.dp),
@@ -115,10 +126,33 @@ fun ConfirmScreen(step: Int, onDone: (String) -> Unit, onCancel: () -> Unit) {
             textStyle = TextStyle(
                 fontSize = 30.sp,
                 fontWeight = FontWeight.Bold,
-                color = MaterialTheme.colorScheme.onSurface
+                color = fieldText
+            ),
+            colors = OutlinedTextFieldDefaults.colors(
+                focusedContainerColor = fieldBg,
+                unfocusedContainerColor = fieldBg,
+                focusedTextColor = fieldText,
+                unfocusedTextColor = fieldText,
+                cursorColor = fieldAccent,
+                focusedBorderColor = fieldAccent,
+                unfocusedBorderColor = fieldBorderIdle,
+                focusedLabelColor = fieldAccent,
+                unfocusedLabelColor = hintColor,
+                focusedSupportingTextColor = supportColor,
+                unfocusedSupportingTextColor = supportColor,
+                errorTextColor = fieldText,
+                errorCursorColor = fieldAccent,
+                errorBorderColor = MaterialTheme.colorScheme.error,
+                errorSupportingTextColor = MaterialTheme.colorScheme.error
             ),
             keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-            supportingText = { Text("Целое число от 1 до 999999, без цифр после запятой") },
+            supportingText = {
+                Text(
+                    "Целое число от 1 до 999999, без цифр после запятой",
+                    color = if (value.isNotEmpty() && !validReading)
+                        MaterialTheme.colorScheme.error else supportColor
+                )
+            },
             isError = value.isNotEmpty() && !validReading,
             modifier = Modifier.fillMaxWidth()
         )
