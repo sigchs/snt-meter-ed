@@ -14,6 +14,7 @@ import androidx.compose.foundation.gestures.calculateZoom
 import androidx.compose.foundation.layout.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
@@ -41,6 +42,10 @@ import kotlin.math.roundToInt
  * Экран обрезки: авто-зона из OcrEngine с возможностью обвести рамку пальцем,
  * зум щипком (1x..8x) и панорамирование при увеличенном кадре.
  * Рамка хранится в долях снимка (0..1), поэтому зум на результат не влияет.
+ *
+ * Важно: внутри pointerInput все "живые" значения (зум, сдвиг, точки обводки,
+ * колбэки) читаются через rememberUpdatedState — иначе они застывают в момент
+ * запуска жестового блока и обводка/зум ломаются (классическая ловушка Compose).
  */
 @Composable
 fun CropScreen(
@@ -58,15 +63,15 @@ fun CropScreen(
 
     var zone by remember(photoFile) { mutableStateOf<GeomRect?>(null) }
     var searching by remember { mutableStateOf(true) }
-    var dragPoints by remember { mutableStateOf(listOf<Offset>()) }
+    var dragPoints by remember(photoFile) { mutableStateOf(listOf<Offset>()) }
     var manualCrop by remember(photoFile) { mutableStateOf<GeomRect?>(autoZone) }
     var boxSize by remember { mutableStateOf(IntSize.Zero) }
     var busy by remember { mutableStateOf(false) }
     var zoneAttempt by remember(photoFile) { mutableStateOf(0) }
 
     // зум и панорамирование — только визуальный слой
-    var zoom by remember(photoFile) { mutableStateOf(1f) }
-    var offset by remember(photoFile) { mutableStateOf(Offset.Zero) }
+    var zoom by rememberSaveable(photoFile) { mutableStateOf(1f) }
+    var offset by rememberSaveable(photoFile) { mutableStateOf(Offset.Zero) }
 
     val frameColor = Color(0xFFB39DDB)
 
@@ -139,7 +144,7 @@ fun CropScreen(
             color = MaterialTheme.colorScheme.outline
         )
         Text(
-            "Два пальца — увеличить, один — двигать или обводить",
+            "Два пальца — увеличить, один — обводить (на 1x) или двигать кадр",
             style = MaterialTheme.typography.labelSmall,
             color = MaterialTheme.colorScheme.outline
         )
@@ -247,6 +252,100 @@ private fun CropStage(
             )
         }
 
+        // ЖЕСТОВЫЙ СЛОЙ: добавлен раньше плашки зума, чтобы тап по плашке доходил
+        Box(
+            modifier = Modifier
+                .matchParentSize()
+                .pointerInput(bitmap, boxSize) {
+                    val fit0 = fitScale(bitmap, boxSize)
+                    val d = Offset(
+                        (boxSize.width - bitmap.width * fit0) / 2f,
+                        (boxSize.height - bitmap.height * fit0) / 2f
+                    )
+                    // живые значения и колбэки — через rememberUpdatedState,
+                    // иначе они застывают в момент запуска блока
+                    val zoomCur = rememberUpdatedState(zoom)
+                    val offsetCur = rememberUpdatedState(offset)
+                    val onZoomCur = rememberUpdatedState(onZoom)
+                    val onDragCur = rememberUpdatedState(onDrag)
+                    val onManualCropCur = rememberUpdatedState(onManualCrop)
+                    fun toFrac(p: Offset): Offset {
+                        val bw = bitmap.width * fit0 * zoomCur.value
+                        val bh = bitmap.height * fit0 * zoomCur.value
+                        return Offset(
+                            ((p.x - d.x - offsetCur.value.x) / bw).coerceIn(0f, 1f),
+                            ((p.y - d.y - offsetCur.value.y) / bh).coerceIn(0f, 1f)
+                        )
+                    }
+                    awaitEachGesture {
+                        val down = awaitFirstDown(requireUnconsumed = false)
+                        var drawing = false
+                        var zooming = false
+                        // точки обводки накапливаем в локальном списке —
+                        // чтение состояния внутри жеста ненадёжно
+                        val pts = ArrayList<Offset>()
+                        pts.add(down.position)
+                        onDragCur.value(pts.toList())
+                        do {
+                            val event = awaitPointerEvent()
+                            val pressed = event.changes.filter { it.pressed }
+                            if (pressed.size >= 2) {
+                                zooming = true
+                                drawing = false
+                                pts.clear()
+                                onDragCur.value(emptyList())
+                                val zc = event.calculateZoom()
+                                val pan = event.calculatePan()
+                                if (zc != 1f) {
+                                    // масштаб вокруг точки между пальцами + сдвиг одним шагом
+                                    val oldScale = zoomCur.value
+                                    val newScale = (oldScale * zc).coerceIn(1f, 8f)
+                                    val c = event.calculateCentroid(useCurrent = true) - d
+                                    val newOff = c - (c - offsetCur.value) * (newScale / oldScale) + pan
+                                    onZoomCur.value(newScale, clampOffset(newOff, boxSize, bitmap, newScale))
+                                } else {
+                                    onZoomCur.value(
+                                        zoomCur.value,
+                                        clampOffset(offsetCur.value + pan, boxSize, bitmap, zoomCur.value)
+                                    )
+                                }
+                                event.changes.forEach { it.consume() }
+                            } else if (pressed.size == 1) {
+                                val ch = pressed[0]
+                                if (zooming || zoomCur.value > 1.01f) {
+                                    // при увеличении один палец двигает кадр
+                                    onZoomCur.value(
+                                        zoomCur.value,
+                                        clampOffset(offsetCur.value + ch.positionChange(), boxSize, bitmap, zoomCur.value)
+                                    )
+                                    ch.consume()
+                                } else {
+                                    drawing = true
+                                    pts.add(ch.position)
+                                    onDragCur.value(pts.toList())
+                                    ch.consume()
+                                }
+                            }
+                        } while (event.changes.any { it.pressed })
+                        // конец обводки: рамка из точек + убрать штрих с экрана
+                        if (drawing && pts.size > 2) {
+                            var l = Float.MAX_VALUE; var t = Float.MAX_VALUE
+                            var r = -Float.MAX_VALUE; var btm = -Float.MAX_VALUE
+                            pts.forEach { p ->
+                                val f = toFrac(p)
+                                l = min(l, f.x); t = min(t, f.y)
+                                r = max(r, f.x); btm = max(btm, f.y)
+                            }
+                            if (r - l > 0.03f && btm - t > 0.03f) {
+                                onManualCropCur.value(GeomRect(l, t, r, btm))
+                            }
+                        }
+                        onDragCur.value(emptyList())
+                    }
+                }
+        )
+
+        // Плашка зума — ПОСЛЕ жестового слоя, чтобы тап по ней доходил
         Box(
             modifier = Modifier
                 .align(Alignment.BottomEnd)
@@ -263,81 +362,6 @@ private fun CropStage(
                 style = MaterialTheme.typography.labelMedium
             )
         }
-
-        // жесты: в отдельном слое поверх снимка, чтобы не мешать кнопкам
-        Box(
-            modifier = Modifier
-                .matchParentSize()
-                .pointerInput(bitmap, boxSize) {
-                    val fit0 = fitScale(bitmap, boxSize)
-                    val d = Offset(
-                        (boxSize.width - bitmap.width * fit0) / 2f,
-                        (boxSize.height - bitmap.height * fit0) / 2f
-                    )
-                    fun toFrac(p: Offset): Offset {
-                        val bw = bitmap.width * fit0 * zoom
-                        val bh = bitmap.height * fit0 * zoom
-                        return Offset(
-                            ((p.x - d.x - offset.x) / bw).coerceIn(0f, 1f),
-                            ((p.y - d.y - offset.y) / bh).coerceIn(0f, 1f)
-                        )
-                    }
-                    awaitEachGesture {
-                        val down = awaitFirstDown(requireUnconsumed = false)
-                        var drawing = false
-                        var zooming = false
-                        onDrag(listOf(down.position))
-                        do {
-                            val event = awaitPointerEvent()
-                            val pressed = event.changes.filter { it.pressed }
-                            if (pressed.size >= 2) {
-                                zooming = true
-                                drawing = false
-                                onDrag(emptyList())
-                                val z = event.calculateZoom()
-                                if (z != 1f) {
-                                    val oldScale = zoom
-                                    val newScale = (zoom * z).coerceIn(1f, 8f)
-                                    val c = event.calculateCentroid(useCurrent = true) - d
-                                    onZoom(
-                                        newScale,
-                                        c - (c - offset) * (newScale / oldScale)
-                                    )
-                                }
-                                onZoom(zoom, clampOffset(
-                                    offset + event.calculatePan(), boxSize, bitmap, zoom))
-                                event.changes.forEach { it.consume() }
-                            } else if (pressed.size == 1) {
-                                val ch = pressed[0]
-                                if (zooming || zoom > 1.01f) {
-                                    onZoom(
-                                        zoom,
-                                        clampOffset(offset + ch.positionChange(),
-                                            boxSize, bitmap, zoom)
-                                    )
-                                    ch.consume()
-                                } else {
-                                    drawing = true
-                                    onDrag(dragPoints + ch.position)
-                                    ch.consume()
-                                }
-                            }
-                        } while (event.changes.any { it.pressed })
-                        if (drawing && dragPoints.size > 2) {
-                            var l = Float.MAX_VALUE; var t = Float.MAX_VALUE
-                            var r = -Float.MAX_VALUE; var btm = -Float.MAX_VALUE
-                            dragPoints.forEach { p ->
-                                val f = toFrac(p)
-                                l = min(l, f.x); t = min(t, f.y)
-                                r = max(r, f.x); btm = max(btm, f.y)
-                            }
-                            if (r - l > 0.03f && btm - t > 0.03f) {
-                                onManualCrop(GeomRect(l, t, r, btm))
-                            }
-                        }
-                    }
-                }
-        )
     }
 }
 
