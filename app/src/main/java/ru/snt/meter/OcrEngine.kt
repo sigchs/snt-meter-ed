@@ -491,7 +491,7 @@ object OcrEngine {
                 val cur = clusters.lastOrNull()
                 val avgH = cur?.map { it.rect.height() }?.average() ?: 0.0
                 if (cur != null &&
-                    ln.rect.top - cur.last().rect.bottom < 1.2 * max(avgH, ln.rect.height().toDouble())
+                    ln.rect.top - cur.last().rect.bottom < 1.2 * max(avgH, ln.rect.height.toDouble())
                 ) {
                     cur.add(ln)
                 } else {
