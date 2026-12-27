@@ -3,9 +3,10 @@ package ru.snt.meter
 import android.content.Context
 import android.widget.Toast
 import androidx.activity.compose.BackHandler
-import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.Column
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.TextButton
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.List as ListIcon
 import androidx.compose.material.icons.filled.Home
@@ -19,11 +20,15 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withContext
 import ru.snt.meter.ui.*
+
+/** Число из строки без нецифровых символов — как в Excel-экспорте. */
+private fun digitsLong(s: String?): Long? = s?.filter { it.isDigit() }?.toLongOrNull()
 
 sealed class Screen {
     data class Home(val tab: Int) : Screen()
@@ -53,14 +58,6 @@ private val AppColors = androidx.compose.material3.darkColorScheme(
     onError = Color(0xFF2A1A1E)
 )
 
-
-/** Цифровое значение строки для сверки суммы (буквы и разделители игнорируются). */
-private fun digitsToLong(s: String?): Long? {
-    if (s == null) return null
-    val d = s.filter { it.isDigit() }
-    return d.ifEmpty { return null }.toLongOrNull()
-}
-
 @Composable
 fun App() {
     MaterialTheme(colorScheme = AppColors) {
@@ -85,51 +82,45 @@ private fun AppBody() {
 
     val current = backStack.last()
 
-    // расхождение суммы: (Т1, Т2, записанная сумма)
-    var sumMismatch by remember { mutableStateOf<Triple<Long, Long, Long>?>(null) }
+    // сверка "Сумма = Т1 + Т2" для двухтарифного счётчика: (вычислено, введено)
+    var sumDiff by remember { mutableStateOf<Pair<Long, Long>?>(null) }
 
     // автоочистка записей старше трёх месяцев при запуске
     LaunchedEffect(Unit) { Repo.cleanup(context) }
 
-    /**
-     * Строит кроп снимка по автозоне показаний. Suspend: detectZone требует корутины.
-     * Любая ошибка -> null без падения.
-     */
-    suspend fun autoCropOf(file: java.io.File): android.graphics.Bitmap? {
-        return kotlinx.coroutines.withContext(Dispatchers.IO) {
+    /** Кроп по автозоне для снимка без экрана обрезки (ручной режим, страховка при сохранении). */
+    suspend fun autoCropOf(file: java.io.File): android.graphics.Bitmap? =
+        withContext(Dispatchers.IO) {
             runCatching {
-                val bmp = ImageUtils.decodeDownscaled(file) ?: return@runCatching null
-                val rect = OcrEngine.detectZone(bmp) ?: return@runCatching null
-                ImageUtils.cropBitmap(bmp, rect)
+                ImageUtils.decodeDownscaled(file)?.let { bmp ->
+                    OcrEngine.detectZone(bmp)?.let { z -> ImageUtils.cropBitmap(bmp, z) } ?: bmp
+                }
             }.getOrNull()
         }
-    }
 
     fun saveReading(ctx: Context) {
         val steps = Session.results
         val t1 = steps.getOrNull(0)?.value
         val t2 = if (Session.tariff == 2) steps.getOrNull(1)?.value else null
         val sum = if (Session.tariff == 2) steps.getOrNull(2)?.value else t1
+        // страховка: фото шага есть, а кроп ещё не построен — досоздаём перед сохранением
+        steps.forEachIndexed { i, s ->
+            if (s.crop == null && s.photoFile != null) {
+                val crop = runBlocking {
+                    withContext(Dispatchers.IO) { autoCropOf(s.photoFile!!) }
+                }
+                if (crop != null) Session.results[i] = Session.results[i].copy(crop = crop)
+            }
+        }
         // имена фото в альбоме: "уч 5, Т1.jpg" / "уч 5, Т2.jpg" / "уч 5, Сумма.jpg"
         val photos = mutableListOf<java.io.File>()
         val crops = mutableListOf<android.graphics.Bitmap?>()
         steps.forEachIndexed { i, s ->
             s.photoFile?.let { f ->
-                var crop = s.crop
-                // страховка: кроп не успел построиться в фоне — досоздаём здесь
-                if (crop == null) {
-                    crop = kotlinx.coroutines.runBlocking { autoCropOf(f) }
-                    val cur = Session.results.getOrNull(i)
-                    if (cur != null && cur.photoFile == f) {
-                        Session.results[i] = cur.copy(crop = crop)
-                    }
-                }
                 val lbl = if (Session.tariff == 2) s.label else "Сумма"
-                runCatching {
-                    PhotoSaver.saveToAlbum(ctx, f, baseName = "уч " + Session.plot + ", " + lbl)
-                }
+                runCatching { PhotoSaver.saveToAlbum(ctx, f, baseName = "уч " + Session.plot + ", " + lbl) }
                 photos.add(f)
-                crops.add(crop)
+                crops.add(s.crop)
             }
         }
         val rec = Repo.add(ctx, Session.plot, Session.tariff, t1, t2, sum, photos, crops)
@@ -137,37 +128,16 @@ private fun AppBody() {
         Session.reset()
     }
 
-    /**
-     * Проверка «Сумма = Т1 + Т2» перед сохранением. При расхождении показывает
-     * диалог с выбором: подставить вычисленную сумму, оставить как есть
-     * (дробная часть дисплея даёт законные расхождения на единицу) или перевести.
-     */
-    fun checkSumAndSave(ctx: Context) {
-        if (Session.tariff == 2) {
-            val a = digitsToLong(Session.results.getOrNull(0)?.value)
-            val b = digitsToLong(Session.results.getOrNull(1)?.value)
-            val s = digitsToLong(Session.results.getOrNull(2)?.value)
-            if (a != null && b != null && s != null && s != a + b) {
-                sumMismatch = Triple(a, b, s)
-                return
-            }
-        }
-        saveReading(ctx)
-        goHome()
-        push(Screen.Saved)
-    }
-
     fun photoTaken(step: Int, file: java.io.File, fromGallery: Boolean) {
         if (Session.manual) {
             val i = step.coerceIn(0, Session.results.size - 1)
             val s = Session.results[i]
             Session.results[i] = s.copy(photoFile = file, fromGallery = fromGallery)
-            // кроп в ручном режиме строим в фоне по автозоне — экран обрезки не открываем
+            // в ручном режиме экран кропа не открывается: кроп строим по автозоне в фоне
             scope.launch {
-                val crop = autoCropOf(file)
+                val crop = withContext(Dispatchers.IO) { autoCropOf(file) }
                 if (crop != null) {
                     val cur = Session.results.getOrNull(i)
-                    // применяем только если это ещё тот же шаг и то же фото
                     if (cur != null && cur.photoFile == file && cur.crop == null) {
                         Session.results[i] = cur.copy(crop = crop)
                     }
@@ -195,7 +165,19 @@ private fun AppBody() {
         Session.pendingCandidates = emptyList()
         Session.pendingBest = null
         if (i == Session.results.size - 1) {
-            checkSumAndSave(context)
+            // сверка "Сумма = Т1 + Т2" для двухтарифного счётчика
+            if (Session.tariff == 2) {
+                val calc = digitsLong(Session.results.getOrNull(0)?.value)
+                    ?.let { a -> digitsLong(Session.results.getOrNull(1)?.value)?.let { a + it } }
+                val got = digitsLong(value)
+                if (calc != null && got != null && calc != got) {
+                    sumDiff = calc to got
+                    return
+                }
+            }
+            saveReading(context)
+            goHome()
+            push(Screen.Saved)
         } else {
             goHome()
             push(Screen.Capture(i + 1))
@@ -213,49 +195,41 @@ private fun AppBody() {
         }
     }
     if (exitAsk) {
-        androidx.compose.material3.AlertDialog(
+        AlertDialog(
             onDismissRequest = { exitAsk = false },
             title = { Text("Выйти?") },
             text = { Text("Закрыть приложение?") },
             confirmButton = {
-                androidx.compose.material3.TextButton(onClick = { exitAsk = false
+                TextButton(onClick = { exitAsk = false
                     (context as? android.app.Activity)?.finish() }) { Text("Выйти") }
             },
-            dismissButton = { androidx.compose.material3.TextButton(onClick = { exitAsk = false }) { Text("Остаться") } }
+            dismissButton = { TextButton(onClick = { exitAsk = false }) { Text("Остаться") } }
         )
     }
 
-    if (sumMismatch != null) {
-        val (a, b, saved) = sumMismatch!!
-        val expected = a + b
+    sumDiff?.let { d ->
+        val lastIdx = Session.results.size - 1
         AlertDialog(
-            onDismissRequest = { sumMismatch = null },
-            title = { Text("Сумма не сходится") },
-            text = { Text("Т1 + Т2 = " + expected + ", а в поле «Сумма» записано " + saved + ".") },
+            onDismissRequest = { sumDiff = null },
+            title = { Text("Проверка суммы") },
+            text = { Text("Т1 + Т2 = " + d.first + ", а в поле «Сумма» указано " + d.second +
+                    ". Что сохранить? (расхождение на единицу бывает из-за дробной части на дисплее)") },
             confirmButton = {
                 TextButton(onClick = {
-                    // подставить вычисленную сумму и сохранить
-                    val i = if (Session.results.size > 2) 2 else Session.results.lastIndex
-                    val cur = Session.results.getOrNull(i)
-                    if (cur != null) Session.results[i] = cur.copy(value = expected.toString())
-                    sumMismatch = null
-                    saveReading(context)
-                    goHome()
-                    push(Screen.Saved)
-                }) { Text("Подставить " + expected) }
+                    sumDiff = null
+                    Session.results[lastIdx] = Session.results[lastIdx].copy(value = d.first.toString())
+                    saveReading(context); goHome(); push(Screen.Saved)
+                }) { Text("Подставить " + d.first) }
             },
             dismissButton = {
-                Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                Column {
                     TextButton(onClick = {
-                        sumMismatch = null
-                        saveReading(context)
-                        goHome()
-                        push(Screen.Saved)
-                    }) { Text("Оставить") }
+                        sumDiff = null
+                        saveReading(context); goHome(); push(Screen.Saved)
+                    }) { Text("Оставить как есть") }
                     TextButton(onClick = {
-                        sumMismatch = null
-                        goHome()
-                        push(Screen.Confirm(2))
+                        sumDiff = null
+                        goHome(); push(Screen.Capture(lastIdx))
                     }) { Text("Переввести") }
                 }
             }
@@ -315,7 +289,7 @@ private fun AppBody() {
                     backStack = backStack.dropLast(1) + Screen.Capture(st)
                 }
             },
-            onSave = { checkSumAndSave(context) },
+            onSave = { saveReading(context); goHome(); push(Screen.Saved) },
             onCancel = { Session.reset(); goHome() }
         )
 
