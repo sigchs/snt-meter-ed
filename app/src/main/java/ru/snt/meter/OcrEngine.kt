@@ -399,7 +399,7 @@ object OcrEngine {
                     else -> 8.0
                 }
                 val topBonus = (1.0 - cyFrac) * 20.0
-                val hBonus = (hFrac.coerceAtMost(0.25) / 0.25) * 15.0
+                val hBonus = (hFrac.coerceAtMost(0.25f) / 0.25f) * 15.0
                 add(num, (base + topBonus + hBonus) * lineW * letterMul)
             }
         }
@@ -437,15 +437,15 @@ object OcrEngine {
             .map { (k, v) -> k to v + 8.0 * ((seen[k] ?: 1) - 1).coerceAtMost(3) }
             .sortedByDescending { it.second }
         val candidates = LinkedHashSet<String>()
-        if (entries.any { it.key.length >= 4 }) {
-            entries.filter { it.key.length > 2 }.forEach { candidates.add(it.key) }
+        if (entries.any { it.first.length >= 4 }) {
+            entries.filter { it.first.length > 2 }.forEach { candidates.add(it.first) }
         } else {
-            entries.forEach { candidates.add(it.key) }
+            entries.forEach { candidates.add(it.first) }
         }
         OcrOutput(candidates.firstOrNull(), candidates.toList())
     }
 
-    private class DigitLine    private class DigitLine(val rect: android.graphics.Rect, val digits: Int) {
+    private class DigitLine(val rect: android.graphics.Rect, val digits: Int) {
         val weight: Int get() = min(digits, 6)
     }
 
