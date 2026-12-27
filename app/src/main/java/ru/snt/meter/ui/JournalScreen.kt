@@ -21,6 +21,7 @@ import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import ru.snt.meter.ImageUtils
+import ru.snt.meter.Learner
 import ru.snt.meter.Months
 import ru.snt.meter.Repo
 import ru.snt.meter.Reading
@@ -95,6 +96,19 @@ fun JournalScreen(modifier: Modifier = Modifier) {
             reading = r,
             onDismiss = { editReading = null },
             onSave = { upd ->
+                // обучение на правках: исправленное значение закрепляется,
+                // прежнее (ошибочное) больше не поднимается в вариантах
+                fun cor(label: String, old: String?, new: String?) {
+                    if (new != null && new.isNotEmpty() && old != new)
+                        Learner.correct(context, r.plot, label, old, new)
+                }
+                if (r.tariff == 2) {
+                    cor("Т1", r.t1, upd.t1)
+                    cor("Т2", r.t2, upd.t2)
+                    cor("Сумма", r.sum, upd.sum)
+                } else {
+                    cor("Т1", r.t1, upd.t1)
+                }
                 Repo.update(context, upd)
                 editReading = null
                 refresh++
@@ -111,7 +125,7 @@ fun JournalScreen(modifier: Modifier = Modifier) {
         AlertDialog(
             onDismissRequest = { exportMsg = null },
             title = { Text("Экспорт") },
-            text = { Text(if (msg.startsWith("Нет")) msg else "Файл сохранён: $msg") },
+            text = { Text(if (msg.startsWith("Нет")) msg else "Файл сохранён: " + msg) },
             confirmButton = { TextButton(onClick = { exportMsg = null }) { Text("Ок") } }
         )
     }

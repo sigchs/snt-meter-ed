@@ -9,6 +9,7 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
@@ -18,6 +19,7 @@ import ru.snt.meter.Session
 
 @Composable
 fun ConfirmScreen(step: Int, onDone: (String) -> Unit, onCancel: () -> Unit) {
+    val context = LocalContext.current
     val two = Session.tariff == 2
     val label = Session.labels.getOrNull(step) ?: "Показание"
 
@@ -35,8 +37,13 @@ fun ConfirmScreen(step: Int, onDone: (String) -> Unit, onCancel: () -> Unit) {
         Session.results.getOrNull(0)?.value?.filter { it.isDigit() }?.ifEmpty { null }
     } else null
 
-    // варианты с учётом контекста: совпадение с суммой — первым, разрядность соседа — выше
-    val ranked = ru.snt.meter.OcrEngine.rankedFor(Session.pendingCandidates, expected, sibling)
+    // контекстное ранжирование (сумма Т1+Т2, разрядность соседа)...
+    val baseRanked = ru.snt.meter.OcrEngine.rankedFor(Session.pendingCandidates, expected, sibling)
+    // ...поверх него — обучение: частые подтверждённые значения вверх,
+    // значения ниже последнего показания участка — вниз
+    val ranked = ru.snt.meter.Learner.rankFor(
+        context, Session.plot, label, baseRanked, expected, sibling
+    )
 
     var value by remember(ranked) { mutableStateOf(ranked.firstOrNull() ?: Session.pendingBest ?: "") }
 
@@ -58,8 +65,8 @@ fun ConfirmScreen(step: Int, onDone: (String) -> Unit, onCancel: () -> Unit) {
         modifier = Modifier.fillMaxSize().padding(16.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
-        Text("Участок № ${Session.plot}", style = MaterialTheme.typography.headlineSmall)
-        Text("Подтверждение: $label", style = MaterialTheme.typography.titleMedium)
+        Text("Участок No " + Session.plot, style = MaterialTheme.typography.headlineSmall)
+        Text("Подтверждение: " + label, style = MaterialTheme.typography.titleMedium)
 
         Session.pendingCropBitmap?.let { bmp ->
             Image(
@@ -89,7 +96,7 @@ fun ConfirmScreen(step: Int, onDone: (String) -> Unit, onCancel: () -> Unit) {
                         ) {
                             Column(modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp)) {
                                 Text(
-                                    if (isBest) "Лучший вариант" else "Вариант ${cardIndex + 1}",
+                                    if (isBest) "Лучший вариант" else "Вариант " + (cardIndex + 1),
                                     style = MaterialTheme.typography.labelSmall,
                                     color = if (isBest) MaterialTheme.colorScheme.primary
                                             else MaterialTheme.colorScheme.outline
@@ -108,7 +115,7 @@ fun ConfirmScreen(step: Int, onDone: (String) -> Unit, onCancel: () -> Unit) {
             }
             val more = Session.pendingCandidates.size - cands.size
             if (more > 0) {
-                Text("…и ещё $more — обведите зону точнее, чтобы сузить выбор",
+                Text("...и ещё " + more + " — обведите зону точнее, чтобы сузить выбор",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.outline)
             }
@@ -165,7 +172,7 @@ fun ConfirmScreen(step: Int, onDone: (String) -> Unit, onCancel: () -> Unit) {
         if (expVal != null && entered != null &&
             kotlin.math.abs(entered - expVal) > mismatchTol
         ) {
-            Text("Не сходится: Т1 + Т2 = $expected",
+            Text("Не сходится: Т1 + Т2 = " + expected,
                 color = MaterialTheme.colorScheme.error,
                 style = MaterialTheme.typography.bodySmall)
         }
