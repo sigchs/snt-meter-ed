@@ -8,7 +8,10 @@ import java.io.File
 
 /**
  * Экспорт показаний в Excel (.xlsx):
- * Участок | Тарифность | Т1 | Т2 | Сумма | Фото (кропы показаний).
+ * Участок | Тарифность | Т1 | Т2 | Сумма | фото-кропы (колонки Т1 / Т2 / Сумма).
+ * У однотарифного счётчика фото одно — попадает в колонку «Т1»;
+ * если в месяце нет двухтарифных записей с двумя и более фото,
+ * фото-колонка остаётся одна с заголовком «Т1».
  */
 object Exporter {
 
@@ -29,12 +32,16 @@ object Exporter {
                 perReading.add(r to crops)
             }
         }
-        val maxCrops = perReading.maxOfOrNull { it.second.size } ?: 0
+
+        // метки фото-колонок: по шагу съёмки, а не «Фото 1/2/3».
+        // Двухтарифный: кроп 0 -> Т1, кроп 1 -> Т2, кроп 2 -> Сумма.
+        // Если ни у одной двухтарифной записи нет двух кропов — колонка одна («Т1»).
+        val anyTwoPhoto = perReading.any { it.first.tariff == 2 && it.second.size > 1 }
+        val photoLabels: List<String> = if (anyTwoPhoto) listOf("Т1", "Т2", "Сумма") else listOf("Т1")
 
         val rows = mutableListOf<List<Any?>>()
         val headers = mutableListOf<Any?>("Участок", "Тарифность", "Т1", "Т2", "Сумма")
-        if (maxCrops == 1) headers.add("Фото")
-        else for (i in 1..maxCrops) headers.add("Фото " + i)
+        photoLabels.forEach { headers.add(it) }
         rows.add(headers)
 
         val images = mutableListOf<XlsxWriter.Img>()
@@ -48,15 +55,17 @@ object Exporter {
                 ?: if (r.tariff == 2 && t1 != null) t1 + (t2 ?: 0L) else t1
             val rowVals = mutableListOf<Any?>(r.plot, tariffTxt, t1,
                 if (r.tariff == 2) t2 else null, sum)
-            for (i in 0 until maxCrops) rowVals.add(null)
+            for (i in photoLabels.indices) rowVals.add(null)
             rows.add(rowVals)
 
             val sheetRow = idx + 1 // строка в листе: 0 — шапка
             crops.forEachIndexed { k, f ->
+                // кропы идут в порядке шагов съёмки; защита от лишних — последняя колонка
+                val col = 5 + k.coerceAtMost(photoLabels.size - 1)
                 val size = jpgSize(f)
                 val w = 96
                 val h = if (size.first > 0) (w * size.second / size.first).coerceIn(40, 200) else 72
-                images.add(XlsxWriter.Img(f, 5 + k, sheetRow, w, h))
+                images.add(XlsxWriter.Img(f, col, sheetRow, w, h))
             }
         }
 
@@ -65,7 +74,7 @@ object Exporter {
             val maxLen = rows.maxOfOrNull { row -> row.getOrNull(col)?.toString()?.length ?: 0 } ?: 0
             (maxLen + 3).coerceAtLeast(8).toDouble()
         }.toMutableList()
-        for (i in 0 until maxCrops) {
+        for (i in photoLabels.indices) {
             if (5 + i < widths.size) widths[5 + i] = 14.0
         }
 
