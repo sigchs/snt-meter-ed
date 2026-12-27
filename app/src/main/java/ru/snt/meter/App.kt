@@ -299,15 +299,15 @@ private fun AppBody() {
         )
 
         is Screen.Crop -> {
-            val srcFile = Session.pendingSourceFile
-            if (srcFile == null) {
+            val src = Session.pendingSourceFile
+            if (src == null) {
                 LaunchedEffect(Unit) {
                     Toast.makeText(context, "Не удалось открыть фото", Toast.LENGTH_SHORT).show()
                     pop()
                 }
             } else {
                 CropScreen(
-                    photoFile = srcFile,
+                    photoFile = src,
                     autoZone = null,
                     onConfirm = { cropped ->
                         scope.launch {
