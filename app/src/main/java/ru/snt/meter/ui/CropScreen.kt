@@ -34,13 +34,16 @@ fun CropScreen(bitmap: Bitmap, onDone: (Bitmap) -> Unit, onCancel: () -> Unit) {
     var manualCrop by remember { mutableStateOf<GeomRect?>(null) }
     var boxSize by remember { mutableStateOf(IntSize.Zero) }
     var busy by remember { mutableStateOf(false) }
+    // счётчик перезапусков автопоиска: кнопка «Автозона» пробует снова
+    var zoneAttempt by remember { mutableStateOf(0) }
 
-    // нейтральный бледно-фиолетовый цвет рамки и обводки
     val frameColor = Color(0xFFB39DDB)
 
-    androidx.compose.runtime.LaunchedEffect(bitmap) {
-        val r = OcrEngine.detectZone(bitmap)
-        zone = r?.let { GeomRect(it.left.toFloat(), it.top.toFloat(), it.right.toFloat(), it.bottom.toFloat()) }
+    LaunchedEffect(bitmap, zoneAttempt) {
+        searching = true
+        zone = OcrEngine.detectZone(bitmap)?.let {
+            GeomRect(it.left.toFloat(), it.top.toFloat(), it.right.toFloat(), it.bottom.toFloat())
+        }
         searching = false
     }
 
@@ -90,16 +93,12 @@ fun CropScreen(bitmap: Bitmap, onDone: (Bitmap) -> Unit, onCancel: () -> Unit) {
                     right = r.right * scale + dx,
                     bottom = r.bottom * scale + dy
                 )
-                // авто-рамка скрывается, как только пользователь начал обводить
                 val shown = if (dragPoints.size > 2) null else (manualCrop ?: zone)
                 if (shown != null) {
                     val sr = toScreen(shown)
-                    // мягкая заливка выбранной области
                     drawRect(frameColor.copy(alpha = 0.10f), topLeft = sr.topLeft, size = sr.size)
-                    // толстая бледно-фиолетовая рамка
                     drawRect(frameColor, topLeft = sr.topLeft, size = sr.size,
                         style = Stroke(width = 12.dp.toPx()))
-                    // тонкая белая сердцевина — рамка видна на любом фоне
                     drawRect(Color.White, topLeft = sr.topLeft, size = sr.size,
                         style = Stroke(width = 3.dp.toPx()))
                 }
@@ -130,12 +129,12 @@ fun CropScreen(bitmap: Bitmap, onDone: (Bitmap) -> Unit, onCancel: () -> Unit) {
 
         Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             OutlinedButton(
-                onClick = { manualCrop = null; dragPoints = emptyList() },
-                enabled = zone != null && !busy,
+                onClick = { manualCrop = null; dragPoints = emptyList(); zoneAttempt++ },
+                enabled = !busy,
                 modifier = Modifier.weight(1f)
             ) { Text("Автозона") }
             OutlinedButton(
-                onClick = { manualCrop = null; dragPoints = emptyList() },
+                onClick = { zone = null; manualCrop = null; dragPoints = emptyList() },
                 enabled = !busy,
                 modifier = Modifier.weight(1f)
             ) { Text("Сброс") }
