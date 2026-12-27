@@ -62,7 +62,7 @@ object OcrEngine {
     private fun validNumbers(line: String): List<String> {
         val out = LinkedHashSet<String>()
         // 1) "целая.дробная" — берём только целую часть, дробь удаляется вместе с разделителем
-        val fraction = Regex("(\d{1,6})\s*[,.;:]\s*(\d{1,3})(?!\d)")
+        val fraction = Regex("""\d{1,6}\s*[,.;:]\s*(\d{1,3})(?!\d)""")
         fraction.findAll(line).forEach { m ->
             val ip = m.groupValues[1]
             if (isValidReading(ip)) out.add(ip)
@@ -70,16 +70,16 @@ object OcrEngine {
         // 2) пробел внутри целой части перед разделителем: "0040 3.9" -> "00403".
         //    Работает только если без склейки целая часть короче 4 цифр — иначе это
         //    два разных числа, а не разорванное показание
-        val glued = Regex("(\d{2,5})\s+(\d{1,2})\s*[,.;:]\s*(\d{1,3})(?!\d)")
+        val glued = Regex("""\d{2,5}\s+(\d{1,2})\s*[,.;:]\s*(\d{1,3})(?!\d)""")
         glued.findAll(line).forEach { m ->
             val g = m.groupValues[1] + m.groupValues[2]
             if (g.length in 4..6 && isValidReading(g)) out.add(g)
         }
-        val work = line.replace(Regex("\d{1,6}\s*[,.;:]\s*\d{1,3}(?!\d)"), " ")
+        val work = line.replace(Regex("""\d{1,6}\s*[,.;:]\s*\d{1,3}(?!\d)"""), " ")
         // 3) отдельные числа. Обрывок из 1-3 цифр, стоящий сразу справа от длинного
         //    числа на той же строке — почти всегда нераспознанная дробная часть
         //    ("57238 42", "7998 166") — отбрасываем целиком
-        val tokens = Regex("\d+").findAll(work).map { it.value to it.range }.toList()
+        val tokens = Regex("""\d+""").findAll(work).map { it.value to it.range }.toList()
         tokens.forEachIndexed { i, (v, rg) ->
             val d = digitsOf(v)
             if (!isValidReading(d)) return@forEachIndexed
@@ -716,7 +716,7 @@ object OcrEngine {
     }
 
     /** Инвертированная копия: для механических счётчиков с белыми цифрами на тёмном фоне. */
-    private fun invertedForZone(src: Bitmap) {
+    private fun invertedForZone(src: Bitmap): Bitmap {
         val out = Bitmap.createBitmap(src.width, src.height, Bitmap.Config.ARGB_8888)
         val pixels = IntArray(src.width * src.height)
         src.getPixels(pixels, 0, src.width, 0, 0, src.width, src.height)
@@ -729,6 +729,6 @@ object OcrEngine {
             )
         }
         out.setPixels(pixels, 0, src.width, 0, 0, src.width, src.height)
-        out
+        return out
     }
 }
