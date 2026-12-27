@@ -1,5 +1,7 @@
 package ru.snt.meter.ui
 
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
@@ -12,15 +14,19 @@ import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import ru.snt.meter.ImageUtils
 import ru.snt.meter.Months
 import ru.snt.meter.Repo
 import ru.snt.meter.Reading
+import java.io.File
 
-/** Журнал месяца: список записей с навигацией по месяцам и экспортом. */
+/** Журнал месяца: список записей с миниатюрами кропов, навигацией по месяцам и экспортом. */
 @Composable
 fun JournalScreen(modifier: Modifier = Modifier) {
     val context = LocalContext.current
@@ -67,18 +73,8 @@ fun JournalScreen(modifier: Modifier = Modifier) {
         } else {
             LazyColumn(modifier = Modifier.fillMaxWidth().weight(1f)) {
                 items(readings, key = { it.id }) { r ->
-                    Column(modifier = Modifier.fillMaxWidth()
-                        .clickable { editReading = r }
-                        .padding(vertical = 10.dp)) {
-                        Text("Участок № ${r.plot}", style = MaterialTheme.typography.titleMedium)
-                        val body = if (r.tariff == 2) {
-                            "Т1: ${r.t1 ?: "—"} · Т2: ${r.t2 ?: "—"} · Сумма: ${r.sum ?: "—"}"
-                        } else {
-                            "Показание: ${r.t1 ?: "—"}"
-                        }
-                        Text(body, style = MaterialTheme.typography.bodyMedium)
-                        HorizontalDivider(modifier = Modifier.padding(top = 8.dp))
-                    }
+                    JournalRow(r, onOpen = { editReading = r })
+                    HorizontalDivider(modifier = Modifier.padding(top = 8.dp))
                 }
             }
         }
@@ -122,33 +118,93 @@ fun JournalScreen(modifier: Modifier = Modifier) {
 }
 
 @Composable
+private fun JournalRow(r: Reading, onOpen: () -> Unit) {
+    val context = LocalContext.current
+    val cropFile = remember(r.id) {
+        r.photos.firstOrNull { it.contains("crop") }?.let { name ->
+            File(File(File(context.filesDir, "months"), r.month), name)
+        }?.takeIf { it.exists() }
+    }
+    var thumb by remember(r.id) { mutableStateOf<android.graphics.Bitmap?>(null) }
+    LaunchedEffect(cropFile) {
+        cropFile?.let { thumb = ImageUtils.decodeDownscaled(it) }
+    }
+
+    Row(
+        modifier = Modifier.fillMaxWidth()
+            .clickable { onOpen() }
+            .padding(vertical = 10.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        thumb?.let { bmp ->
+            Image(
+                bitmap = bmp.asImageBitmap(),
+                contentDescription = "Кроп показания",
+                modifier = Modifier.size(56.dp),
+                contentScale = ContentScale.Crop
+            )
+        } ?: Box(
+            modifier = Modifier.size(56.dp)
+                .background(MaterialTheme.colorScheme.surfaceVariant),
+            contentAlignment = Alignment.Center
+        ) {
+            Text(
+                "нет\nфото",
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.outline
+            )
+        }
+        Spacer(Modifier.width(12.dp))
+        Column(modifier = Modifier.weight(1f)) {
+            Text("Участок No " + r.plot, style = MaterialTheme.typography.titleMedium)
+            val body = if (r.tariff == 2) {
+                "T1: " + (r.t1 ?: "-") + " · T2: " + (r.t2 ?: "-") + " · Сумма: " + (r.sum ?: "-")
+            } else {
+                "Показание: " + (r.t1 ?: "-")
+            }
+            Text(body, style = MaterialTheme.typography.bodyMedium)
+        }
+    }
+}
+
+@Composable
 private fun EditReadingDialog(
     reading: Reading,
     onDismiss: () -> Unit,
     onSave: (Reading) -> Unit,
     onDelete: () -> Unit
 ) {
+    val context = LocalContext.current
     val t1 = remember(reading) { mutableStateOf(reading.t1 ?: "") }
     val t2 = remember(reading) { mutableStateOf(reading.t2 ?: "") }
     val sum = remember(reading) { mutableStateOf(reading.sum ?: "") }
     var delAsk by remember { mutableStateOf(false) }
 
+    // кропы записи для предпросмотра
+    val cropFiles = remember(reading) {
+        val dir = File(File(context.filesDir, "months"), reading.month)
+        reading.photos.filter { it.contains("crop") }.map { File(dir, it) }.filter { it.exists() }
+    }
+
     AlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text("Участок № ${reading.plot}") },
+        title = { Text("Участок No " + reading.plot) },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                cropFiles.firstOrNull()?.let { f ->
+                    CropPreview(f)
+                }
                 OutlinedTextField(value = if (reading.tariff == 2) t1.value else sum.value,
                     onValueChange = {
                         if (reading.tariff == 2) t1.value = it.filter { c -> c.isDigit() }
                         else sum.value = it.filter { c -> c.isDigit() }
                     },
-                    label = { Text(if (reading.tariff == 2) "Т1" else "Показание") },
+                    label = { Text(if (reading.tariff == 2) "T1" else "Показание") },
                     singleLine = true)
                 if (reading.tariff == 2) {
                     OutlinedTextField(value = t2.value,
                         onValueChange = { t2.value = it.filter { c -> c.isDigit() } },
-                        label = { Text("Т2") }, singleLine = true)
+                        label = { Text("T2") }, singleLine = true)
                     OutlinedTextField(value = sum.value,
                         onValueChange = { sum.value = it.filter { c -> c.isDigit() } },
                         label = { Text("Сумма") }, singleLine = true)
@@ -176,9 +232,24 @@ private fun EditReadingDialog(
         AlertDialog(
             onDismissRequest = { delAsk = false },
             title = { Text("Удалить запись?") },
-            text = { Text("Показания участка № ${reading.plot} будут удалены.") },
+            text = { Text("Показания участка No " + reading.plot + " будут удалены.") },
             confirmButton = { TextButton(onClick = { delAsk = false; onDelete() }) { Text("Удалить") } },
             dismissButton = { TextButton(onClick = { delAsk = false }) { Text("Отмена") } }
+        )
+    }
+}
+
+/** Миниатюра-предпросмотр кропа в диалоге редактирования. */
+@Composable
+private fun CropPreview(file: File) {
+    var bmp by remember(file) { mutableStateOf<android.graphics.Bitmap?>(null) }
+    LaunchedEffect(file) { bmp = ImageUtils.decodeDownscaled(file) }
+    bmp?.let { b ->
+        Image(
+            bitmap = b.asImageBitmap(),
+            contentDescription = "Кроп показания",
+            modifier = Modifier.fillMaxWidth().height(160.dp),
+            contentScale = ContentScale.FillWidth
         )
     }
 }
