@@ -1,5 +1,6 @@
 package ru.snt.meter
 
+import android.content.ContentUris
 import android.content.Context
 import android.os.Environment
 import java.io.File
@@ -49,23 +50,75 @@ object Exporter {
         val cacheFile = File(c.cacheDir, base)
         XlsxWriter.write(cacheFile, rows, widths)
         if (cacheFile.length() == 0L) return null
-        // Android не перезаписывает файл в «Загрузках», а кладёт рядом «…(1).xlsx»:
-        // пользователь открывает старую пустую копию. Перед записью удаляем
-        // все прежние файлы этого месяца, чтобы остался только свежий
-        deleteOldCopies(c, base)
+
         return try {
             val cr = c.contentResolver
             if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.Q) {
-                val values = android.content.ContentValues().apply {
-                    put(android.provider.MediaStore.Downloads.DISPLAY_NAME, base)
-                    put(android.provider.MediaStore.Downloads.MIME_TYPE,
-                        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
-                    put(android.provider.MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS)
+                val collection = android.provider.MediaStore.Downloads.EXTERNAL_CONTENT_URI
+                val mime = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+
+                // подчистим прежние копии этого месяца (в том числе пустые дубли «(1)»)
+                deleteOldCopies(c, base)
+
+                // если удалить не удалось — найдём существующий файл и перезапишем его на месте
+                val existing: android.net.Uri? = cr.query(
+                    collection,
+                    arrayOf(android.provider.MediaStore.MediaColumns._ID),
+                    android.provider.MediaStore.MediaColumns.DISPLAY_NAME + " = ?",
+                    arrayOf(base),
+                    null
+                )?.use { cur ->
+                    if (cur.moveToFirst()) {
+                        ContentUris.withAppendedId(collection, cur.getLong(0))
+                    } else {
+                        null
+                    }
                 }
-                val uri = cr.insert(android.provider.MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
-                    ?: return localOnly(cacheFile, base)
-                cr.openOutputStream(uri)?.use { out -> cacheFile.inputStream().use { it.copyTo(out) } }
-                    ?: return localOnly(cacheFile, base)
+
+                // новая запись создаётся скрытой (IS_PENDING): пустая заглушка
+                // в «Загрузках» появиться не может, даже если копирование упадёт
+                val uri: android.net.Uri = existing ?: run {
+                    val values = android.content.ContentValues().apply {
+                        put(android.provider.MediaStore.Downloads.DISPLAY_NAME, base)
+                        put(android.provider.MediaStore.Downloads.MIME_TYPE, mime)
+                        put(android.provider.MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS)
+                        put(android.provider.MediaStore.MediaColumns.IS_PENDING, 1)
+                    }
+                    cr.insert(collection, values)
+                } ?: return localOnly(cacheFile, base)
+
+                // копируем данные; "wt" — перезапись с обнулением длины
+                val copied = try {
+                    cr.openOutputStream(uri, "wt")?.use { out ->
+                        cacheFile.inputStream().use { inp ->
+                            inp.copyTo(out)
+                            out.flush()
+                        }
+                        true
+                    } ?: false
+                } catch (e: Exception) {
+                    false
+                }
+
+                if (!copied) {
+                    // записать не удалось: убираем заглушку, чтобы в «Загрузках»
+                    // не остался пустой файл
+                    if (existing == null) {
+                        try { cr.delete(uri, null, null) } catch (e: Exception) { }
+                    }
+                    return localOnly(cacheFile, base)
+                }
+
+                // файл записан — раскрываем его
+                if (existing == null) {
+                    try {
+                        val done = android.content.ContentValues().apply {
+                            put(android.provider.MediaStore.MediaColumns.IS_PENDING, 0)
+                        }
+                        cr.update(uri, done, null, null)
+                    } catch (e: Exception) { }
+                }
+
                 ExportedFile(cacheFile, "Загрузки/$base")
             } else {
                 @Suppress("DEPRECATION")
@@ -101,7 +154,8 @@ object Exporter {
                 }
             }
         } catch (e: Exception) {
-            // удалить не удалось (например, после переустановки приложения) — не критично
+            // удалить не удалось (например, после переустановки приложения) —
+            // в этом случае существующий файл будет перезаписан на месте
         }
     }
 }
