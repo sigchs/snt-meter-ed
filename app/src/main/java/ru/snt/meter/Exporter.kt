@@ -2,10 +2,14 @@ package ru.snt.meter
 
 import android.content.ContentUris
 import android.content.Context
+import android.graphics.BitmapFactory
 import android.os.Environment
 import java.io.File
 
-/** Экспорт показаний в Excel (.xlsx): Участок | Тарифность | Т1 | Т2 | Сумма. */
+/**
+ * Экспорт показаний в Excel (.xlsx):
+ * Участок | Тарифность | Т1 | Т2 | Сумма | Фото (кропы показаний).
+ */
 object Exporter {
 
     data class ExportedFile(val file: File, val displayPath: String)
@@ -15,16 +19,44 @@ object Exporter {
             .filter { Repo.readingsForMonth(c, it).isNotEmpty() }
         if (months.isEmpty()) return null
 
-        val rows = mutableListOf<List<Any?>>()
-        rows.add(listOf("Участок", "Тарифность", "Т1", "Т2", "Сумма"))
+        // записи вместе с их кропами (файлы лежат в filesDir/months/<месяц>/)
+        val perReading = mutableListOf<Pair<Reading, List<File>>>()
         months.forEach { m ->
+            val dir = File(File(c.filesDir, "months"), m)
             Repo.readingsForMonth(c, m).forEach { r ->
-                val tariffTxt = if (r.tariff == 2) "Двухтарифный" else "Однотарифный"
-                val t1 = digits(r.t1)?.toLongOrNull()
-                val t2 = digits(r.t2)?.toLongOrNull()
-                val sum = digits(r.sum)?.toLongOrNull()
-                    ?: if (r.tariff == 2 && t1 != null) t1 + (t2 ?: 0L) else t1
-                rows.add(listOf(r.plot, tariffTxt, t1, if (r.tariff == 2) t2 else null, sum))
+                val crops = r.photos.filter { it.contains("crop") }
+                    .map { File(dir, it) }.filter { it.exists() }
+                perReading.add(r to crops)
+            }
+        }
+        val maxCrops = perReading.maxOfOrNull { it.second.size } ?: 0
+
+        val rows = mutableListOf<List<Any?>>()
+        val headers = mutableListOf<Any?>("Участок", "Тарифность", "Т1", "Т2", "Сумма")
+        if (maxCrops == 1) headers.add("Фото")
+        else for (i in 1..maxCrops) headers.add("Фото " + i)
+        rows.add(headers)
+
+        val images = mutableListOf<XlsxWriter.Img>()
+        perReading.forEachIndexed { idx, pair ->
+            val r = pair.first
+            val crops = pair.second
+            val tariffTxt = if (r.tariff == 2) "Двухтарифный" else "Однотарифный"
+            val t1 = digits(r.t1)?.toLongOrNull()
+            val t2 = digits(r.t2)?.toLongOrNull()
+            val sum = digits(r.sum)?.toLongOrNull()
+                ?: if (r.tariff == 2 && t1 != null) t1 + (t2 ?: 0L) else t1
+            val rowVals = mutableListOf<Any?>(r.plot, tariffTxt, t1,
+                if (r.tariff == 2) t2 else null, sum)
+            for (i in 0 until maxCrops) rowVals.add(null)
+            rows.add(rowVals)
+
+            val sheetRow = idx + 1 // строка в листе: 0 — шапка
+            crops.forEachIndexed { k, f ->
+                val size = jpgSize(f)
+                val w = 96
+                val h = if (size.first > 0) (w * size.second / size.first).coerceIn(40, 200) else 72
+                images.add(XlsxWriter.Img(f, 5 + k, sheetRow, w, h))
             }
         }
 
@@ -32,12 +64,24 @@ object Exporter {
         val widths = (0 until rows[0].size).map { col ->
             val maxLen = rows.maxOfOrNull { row -> row.getOrNull(col)?.toString()?.length ?: 0 } ?: 0
             (maxLen + 3).coerceAtLeast(8).toDouble()
+        }.toMutableList()
+        for (i in 0 until maxCrops) {
+            if (5 + i < widths.size) widths[5 + i] = 14.0
         }
 
         val monthForName = month ?: Months.current()
         val base = Months.exportName(monthForName) + ".xlsx"
 
-        return saveToDownloads(c, base, rows, widths)
+        return saveToDownloads(c, base, rows, widths, images)
+    }
+
+    /** Размер jpg по границам, без декодирования в память. */
+    private fun jpgSize(f: File): Pair<Int, Int> = try {
+        val o = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeFile(f.absolutePath, o)
+        o.outWidth to o.outHeight
+    } catch (e: Exception) {
+        0 to 0
     }
 
     private fun digits(s: String?): String? {
@@ -46,9 +90,13 @@ object Exporter {
         return if (d.isEmpty()) null else d
     }
 
-    private fun saveToDownloads(c: Context, base: String, rows: List<List<Any?>>, widths: List<Double>): ExportedFile? {
+    private fun saveToDownloads(
+        c: Context, base: String,
+        rows: List<List<Any?>>, widths: List<Double>,
+        images: List<XlsxWriter.Img>
+    ): ExportedFile? {
         val cacheFile = File(c.cacheDir, base)
-        XlsxWriter.write(cacheFile, rows, widths)
+        XlsxWriter.write(cacheFile, rows, widths, images)
         if (cacheFile.length() == 0L) return null
 
         return try {

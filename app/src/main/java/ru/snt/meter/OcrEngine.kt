@@ -288,6 +288,170 @@ object OcrEngine {
         return out
     }
 
+    // ---------------------------------------------------------------------
+    // Семисегментный декодер (v34e)
+    // ML Kit обучен на обычных шрифтах и LCD-дисплеи счётчиков (Меркурий 206 N,
+    // 200.02, Энергомера CE102M) не читает вовсе — сегментные «девятки» и
+    // «шестёрки» для него не буквы. Цифры таких экранов разбираются геометрией:
+    // контраст-растяжка -> порог Отсу -> кластеры колонок чернил -> для каждой
+    // цифры замер семи сегментных зон (a..g) -> таблица масок.
+    // Возвращаются строки с точкой-разделителем: "18755.2", "3773.27".
+    // Буквы («кВт», «Сумма») дают нераспознаваемую маску и отбрасываются.
+    // ---------------------------------------------------------------------
+
+    /** Маски семисегментных цифр: 7 символов по сегментам a,b,c,d,e,f,g. */
+    private val SEG_MASKS: Map<String, Char> = mapOf(
+        "1111110" to '0', // a b c d e f
+        "0110000" to '1', // b c
+        "1101101" to '2', // a b g e d
+        "1111001" to '3', // a b g c d
+        "0110011" to '4', // f g b c
+        "1011011" to '5', // a f g c d
+        "1011111" to '6', // a f g e c d
+        "1110000" to '7', // a b c
+        "1111111" to '8',
+        "1111011" to '9'  // a b c d f g
+    )
+
+    private class SegRun(val x0: Int, val x1: Int)
+    private class SegCell(val x0: Int, val x1: Int, val y0: Int, val y1: Int)
+
+    private fun sevenSegmentReads(src: Bitmap): List<String> {
+        return try {
+            val targetH = 150
+            val bmp = if (src.height in 1 until targetH) {
+                val k = targetH.toFloat() / src.height
+                Bitmap.createScaledBitmap(
+                    src,
+                    (src.width * k).roundToInt().coerceAtLeast(src.width),
+                    targetH, true
+                )
+            } else src
+            val w = bmp.width
+            val h = bmp.height
+            if (w < 40 || h < 30) return emptyList()
+            // ч/б растяжка по гистограмме вытягивает бледные цифры LCD
+            val gray = toGrayscale(bmp, invert = false)
+            val hist = histogramOf(gray)
+            val thr = otsuThreshold(hist)
+            val px = IntArray(w * h)
+            gray.getPixels(px, 0, w, 0, 0, w, h)
+            // чернила — класс-меньшинство; если тёмного больше половины кадра,
+            // инвертируем: сегменты бывают и светлыми на тёмном фоне
+            val ink = BooleanArray(w * h)
+            var inkCount = 0
+            for (i in px.indices) {
+                ink[i] = Color.red(px[i]) <= thr
+                if (ink[i]) inkCount++
+            }
+            if (inkCount * 2 > w * h) {
+                for (i in ink.indices) ink[i] = !ink[i]
+                inkCount = w * h - inkCount
+            }
+            if (inkCount < 60) return emptyList()
+            // вертикальная проекция: кластеры колонок чернил с зазором до 2px
+            val colInk = IntArray(w)
+            for (x in 0 until w) {
+                for (y in 0 until h) {
+                    if (ink[y * w + x]) colInk[x]++
+                }
+            }
+            val colThr = max(1, h / 60)
+            val runs = mutableListOf<SegRun>()
+            var start = -1
+            var gap = 0
+            for (x in 0 until w) {
+                if (colInk[x] >= colThr) {
+                    if (start < 0) start = x
+                    gap = 0
+                } else if (start >= 0) {
+                    gap++
+                    if (gap > 2) {
+                        runs.add(SegRun(start, x - gap))
+                        start = -1
+                        gap = 0
+                    }
+                }
+            }
+            if (start >= 0) runs.add(SegRun(start, w - 1))
+            if (runs.isEmpty()) return emptyList()
+            // границы кластера по вертикали
+            val cells = mutableListOf<SegCell>()
+            for (r in runs) {
+                var y0 = h
+                var y1 = -1
+                for (x in r.x0..r.x1) {
+                    for (y in 0 until h) {
+                        if (ink[y * w + x]) {
+                            if (y < y0) y0 = y
+                            if (y > y1) y1 = y
+                        }
+                    }
+                }
+                if (y1 > y0) cells.add(SegCell(r.x0, r.x1, y0, y1))
+            }
+            if (cells.isEmpty()) return emptyList()
+            val maxH = cells.maxOf { it.y1 - it.y0 }
+            val digitCells = cells.filter { it.y1 - it.y0 >= maxH * 0.55 }
+            if (digitCells.isEmpty()) return emptyList()
+            val maxBottom = digitCells.maxOf { it.y1 }
+            val widths = digitCells.map { it.x1 - it.x0 }.sorted()
+            val medW = widths[widths.size / 2].coerceAtLeast(3)
+            fun frac(c: SegCell, xa: Double, xb: Double, ya: Double, yb: Double): Double {
+                val l = roundToInt(c.x0 + (c.x1 - c.x0) * xa)
+                val r2 = roundToInt(c.x0 + (c.x1 - c.x0) * xb)
+                val t = roundToInt(c.y0 + (c.y1 - c.y0) * ya)
+                val b = roundToInt(c.y0 + (c.y1 - c.y0) * yb)
+                var cnt = 0
+                var tot = 0
+                for (y in t..b) {
+                    if (y < 0 || y >= h) continue
+                    for (x in l..r2) {
+                        if (x < 0 || x >= w) continue
+                        tot++
+                        if (ink[y * w + x]) cnt++
+                    }
+                }
+                return if (tot == 0) 0.0 else cnt.toDouble() / tot
+            }
+            fun isOn(c: SegCell, xa: Double, xb: Double, ya: Double, yb: Double): Boolean =
+                frac(c, xa, xb, ya, yb) >= 0.28
+            val sb = StringBuilder()
+            var digits = 0
+            for (c in cells.sortedBy { it.x0 }) {
+                val ch = c.y1 - c.y0
+                // точка-разделитель: низкий кластер у базовой линии цифр
+                if (ch < maxH * 0.5 && c.y1 >= maxBottom - maxH * 0.2) {
+                    if (digits > 0 && (sb.isEmpty() || sb[sb.length - 1] != '.')) sb.append('.')
+                    continue
+                }
+                if (ch < maxH * 0.55) continue
+                // узкая полная по высоте ячейка — это «1»: вертикальный штрих
+                // по центру, сегментные зоны справа/слева его не видят
+                val mask = if ((c.x1 - c.x0) < medW * 0.45) {
+                    "0110000"
+                } else {
+                    buildString {
+                        append(if (isOn(c, 0.28, 0.72, 0.02, 0.26)) '1' else '0') // a
+                        append(if (isOn(c, 0.66, 0.98, 0.10, 0.48)) '1' else '0') // b
+                        append(if (isOn(c, 0.66, 0.98, 0.52, 0.90)) '1' else '0') // c
+                        append(if (isOn(c, 0.28, 0.72, 0.74, 0.98)) '1' else '0') // d
+                        append(if (isOn(c, 0.02, 0.34, 0.52, 0.90)) '1' else '0') // e
+                        append(if (isOn(c, 0.02, 0.34, 0.10, 0.48)) '1' else '0') // f
+                        append(if (isOn(c, 0.28, 0.72, 0.40, 0.60)) '1' else '0') // g
+                    }
+                }
+                val d = SEG_MASKS[mask] ?: return emptyList() // неизвестный знак — строка не годится
+                sb.append(d)
+                digits++
+            }
+            if (digits == 0) return emptyList()
+            listOf(sb.toString())
+        } catch (e: Exception) {
+            emptyList()
+        }
+    }
+
     /**
      * Контекстное ранжирование вариантов для экрана подтверждения.
      * 1) Совпадение с ожидаемым значением (для "Сумма" — это Т1 + Т2) ставится первым.
@@ -369,10 +533,13 @@ object OcrEngine {
     /**
      * Распознавание в два слоя.
      * Слой 1 — кадры целиком (оригинал, ч/б, инверсия, бинаризация, без красной дробной
-     * части механического счётчика): даёт строки и грубые варианты.
+     * части механического счётчика): даёт строки и грубые варианты; на каждом проходе
+     * дополнительно работает семисегментный декодер цифровых дисплеев.
      * Слой 2 — каждая найденная строка вырезается из кадра и распознаётся отдельно
      * в крупном масштабе (высота строки ~150px) в трёх вариантах: одна строка крупных
      * цифр ML Kit читает несравнимо надёжнее, чем весь кадр вместе с этикетками.
+     * Декодер семисегментных цифр проходит по тем же фрагментам: ЖК-дисплей,
+     * прочитанный геометрией, весит в общем рейтинге заметно выше текстовых догадок.
      * Строки, где букв не меньше, чем цифр («ГОСТ 31818.11-2012», «230V 50Hz 5(60)A»),
      * теряют вес — это этикетка, а не показания.
      */
@@ -385,6 +552,20 @@ object OcrEngine {
             val w = score * noiseFactor(n)
             if (w > (acc[n] ?: 0.0)) acc[n] = w
             seen[n] = (seen[n] ?: 0) + 1
+        }
+
+        // результат семисегментного декодера: только целая часть до разделителя
+        fun addSeg(s: String, w: Double) {
+            val ip = s.takeWhile { it.isDigit() }
+            if (!isValidReading(ip)) return
+            val base = when {
+                ip.length >= 5 -> 150.0
+                ip.length == 4 -> 130.0
+                ip.length == 3 -> 90.0
+                ip.length == 2 -> 60.0
+                else -> 30.0
+            }
+            add(ip, base * w)
         }
 
         fun scoreNumbers(text: String, lineW: Double, cyFrac: Float, hFrac: Float) {
@@ -410,6 +591,7 @@ object OcrEngine {
             lines.forEach { ln ->
                 scoreNumbers(ln.text, 0.5, ln.cyFrac, ln.hFrac)
             }
+            sevenSegmentReads(bmp).forEach { s -> addSeg(s, 1.0) }
             validNumbers(lines.joinToString(" ") { it.text }).forEach { j ->
                 add(j, 20.0)
             }
@@ -429,6 +611,7 @@ object OcrEngine {
                 recognizeLines(pass).forEach { sub ->
                     scoreNumbers(sub.text, 1.2, sub.cyFrac, sub.hFrac)
                 }
+                sevenSegmentReads(pass).forEach { s -> addSeg(s, 1.2) }
             }
         }
 
@@ -453,6 +636,10 @@ object OcrEngine {
      * Автопоиск зоны показаний: строки с цифрами группируются в кластеры по вертикали,
      * выбирается самый "цифровой" кластер. Если он занял почти весь кадр —
      * берётся одна самая цифровая строка (защита от выбора всего фото).
+     * Третий резерв — бинаризованный кадр: бледный LCD Энергомеры даёт автозону
+     * только после перевода в чёрно-белое. Если ни один из трёх проходов не нашёл
+     * цифр (ML Kit LCD не видит вовсе) — возвращается верхних две трети кадра:
+     * там обычно дисплей, и семисегментный декодер всё равно разберёт цифры.
      */
     suspend fun detectZone(src: Bitmap): android.graphics.Rect? = withContext(Dispatchers.IO) {
         val base = if (max(src.width, src.height) > 1600) {
@@ -461,11 +648,10 @@ object OcrEngine {
                 src, (src.width * k).roundToInt(), (src.height * k).roundToInt(), true
             )
         } else src
-        // третий резерв — бинаризованный кадр: бледный LCD Энергомеры даёт автозону
-        // только после перевода в чёрно-белое
         detectZoneOn(base)
             ?: detectZoneOn(invertedForZone(base))
             ?: detectZoneOn(toBinary(base))
+            ?: android.graphics.Rect(0, 0, base.width, (base.height * 0.66f).roundToInt())
     }
 
     private suspend fun detectZoneOn(src: Bitmap): android.graphics.Rect? = withContext(Dispatchers.IO) {
@@ -517,7 +703,7 @@ object OcrEngine {
                 b = single.rect.bottom
             }
             val dw = ((r - l) * 0.15).roundToInt()
-            val dh = ((b - t) * 0.45).roundToInt().coerceAtLeast(src.height / 40)
+            val dh = ((b - t) * 0.60).roundToInt().coerceAtLeast(src.height / 17)
             android.graphics.Rect(
                 max(0, l - dw),
                 max(0, t - dh),

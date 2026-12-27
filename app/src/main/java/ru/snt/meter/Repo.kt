@@ -4,6 +4,9 @@ import android.content.Context
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
+import java.io.FileOutputStream
+import kotlin.math.max
+import kotlin.math.roundToInt
 
 data class Reading(
     val id: Long,
@@ -14,7 +17,7 @@ data class Reading(
     val t2: String?,
     val sum: String?,
     val createdAt: Long,
-    val photos: List<String> // имена файлов в filesDir/months/<month>/
+    val photos: List<String> // имена файлов в filesDir/months/<month>/; кропы помечены "_crop."
 )
 
 object Repo {
@@ -88,7 +91,21 @@ object Repo {
 
     fun storedMonths(c: Context): List<String> = readAll(c).map { it.month }.distinct().sorted()
 
-    fun add(c: Context, plot: Int, tariff: Int, t1: String?, t2: String?, sum: String?, photos: List<File>): Reading {
+    /**
+     * Добавляет запись месяца. photos — полные снимки шагов, crops — параллельный
+     * список кропов (области показаний) или null: кроп сжимается до ~720px
+     * и сохраняется рядом с именем "<id>_<i>_crop.jpg".
+     */
+    fun add(
+        c: Context,
+        plot: Int,
+        tariff: Int,
+        t1: String?,
+        t2: String?,
+        sum: String?,
+        photos: List<File>,
+        crops: List<android.graphics.Bitmap?> = emptyList()
+    ): Reading {
         val month = Months.current()
         val id = System.currentTimeMillis()
         val dir = File(File(c.filesDir, "months"), month).apply { mkdirs() }
@@ -97,6 +114,9 @@ object Repo {
             val name = "${id}_$i.jpg"
             runCatching { f.copyTo(File(dir, name), overwrite = true) }
             saved.add(name)
+            if (i < crops.size) crops[i]?.let { bmp ->
+                saveCropBitmap(dir, id, i, bmp)?.let { cropName -> saved.add(cropName) }
+            }
         }
         val r = Reading(id, month, plot, tariff, t1, t2, sum, id, saved)
         val all = readAll(c)
@@ -106,6 +126,24 @@ object Repo {
         writeAll(c, all)
         return r
     }
+
+    /** Уменьшенный JPEG кропа; имя содержит "_crop." — по нему журнал и Excel отличают кропы. */
+    private fun saveCropBitmap(dir: File, id: Long, i: Int, bmp: android.graphics.Bitmap): String? =
+        runCatching {
+            val maxSide = 720
+            val k = maxSide.toFloat() / max(bmp.width, bmp.height, 1)
+            val scaled = if (k < 1f) android.graphics.Bitmap.createScaledBitmap(
+                bmp,
+                (bmp.width * k).roundToInt().coerceAtLeast(1),
+                (bmp.height * k).roundToInt().coerceAtLeast(1),
+                true
+            ) else bmp
+            val name = "${id}_${i}_crop.jpg"
+            FileOutputStream(File(dir, name)).use { out ->
+                scaled.compress(android.graphics.Bitmap.CompressFormat.JPEG, 85, out)
+            }
+            name
+        }.getOrNull()
 
     fun update(c: Context, r: Reading) {
         val all = readAll(c)

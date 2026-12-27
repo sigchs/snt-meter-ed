@@ -84,14 +84,16 @@ private fun AppBody() {
         val sum = if (Session.tariff == 2) steps.getOrNull(2)?.value else t1
         // имена фото в альбоме: "уч 5, Т1.jpg" / "уч 5, Т2.jpg" / "уч 5, Сумма.jpg"
         val photos = mutableListOf<java.io.File>()
+        val crops = mutableListOf<android.graphics.Bitmap?>()
         steps.forEachIndexed { i, s ->
             s.photoFile?.let { f ->
                 val lbl = if (Session.tariff == 2) s.label else "Сумма"
                 PhotoSaver.saveToAlbum(ctx, f, baseName = "уч " + Session.plot + ", " + lbl)
                 photos.add(f)
+                crops.add(s.crop)
             }
         }
-        val rec = Repo.add(ctx, Session.plot, Session.tariff, t1, t2, sum, photos)
+        val rec = Repo.add(ctx, Session.plot, Session.tariff, t1, t2, sum, photos, crops)
         Session.lastSaved = rec
         Session.reset()
     }
@@ -112,7 +114,12 @@ private fun AppBody() {
     fun finishStep(step: Int, value: String) {
         val i = step.coerceIn(0, Session.results.size - 1)
         val s = Session.results[i]
-        Session.results[i] = s.copy(value = value, photoFile = Session.pendingSourceFile ?: s.photoFile)
+        // кроп переезжает в шаг до очистки pending-полей
+        Session.results[i] = s.copy(
+            value = value,
+            photoFile = Session.pendingSourceFile ?: s.photoFile,
+            crop = Session.pendingCropBitmap ?: s.crop
+        )
         Session.pendingSourceFile = null
         Session.pendingCropBitmap = null
         Session.pendingCandidates = emptyList()

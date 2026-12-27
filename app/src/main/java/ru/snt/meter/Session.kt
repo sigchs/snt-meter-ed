@@ -24,7 +24,9 @@ object Session {
         val label: String,
         var value: String? = null,
         var photoFile: File? = null,
-        var fromGallery: Boolean = false
+        var fromGallery: Boolean = false,
+        /** Обрезанный фрагмент шага: попадает в запись (журнал и Excel). */
+        var crop: android.graphics.Bitmap? = null
     )
 
     val results = androidx.compose.runtime.mutableStateListOf<Step>()
