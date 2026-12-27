@@ -62,7 +62,7 @@ object OcrEngine {
     private fun validNumbers(line: String): List<String> {
         val out = LinkedHashSet<String>()
         // 1) "целая.дробная" — берём только целую часть, дробь удаляется вместе с разделителем
-        val fraction = Regex(r"""\d{1,6}\s*[,.;:]\s*(\d{1,3})(?!\d)""")
+        val fraction = Regex("\\d{1,6}\\s*[,.;:]\\s*(\\d{1,3})(?!\\d)")
         fraction.findAll(line).forEach { m ->
             val ip = m.groupValues[1]
             if (isValidReading(ip)) out.add(ip)
@@ -70,16 +70,16 @@ object OcrEngine {
         // 2) пробел внутри целой части перед разделителем: "0040 3.9" -> "00403".
         //    Работает только если без склейки целая часть короче 4 цифр — иначе это
         //    два разных числа, а не разорванное показание
-        val glued = Regex(r"""\d{2,5}\s+(\d{1,2})\s*[,.;:]\s*(\d{1,3})(?!\d)""")
+        val glued = Regex("\\d{2,5}\\s+(\\d{1,2})\\s*[,.;:]\\s*(\\d{1,3})(?!\\d)")
         glued.findAll(line).forEach { m ->
             val g = m.groupValues[1] + m.groupValues[2]
             if (g.length in 4..6 && isValidReading(g)) out.add(g)
         }
-        val work = line.replace(Regex(r"""\d{1,6}\s*[,.;:]\s*\d{1,3}(?!\d)"""), " ")
+        val work = line.replace(Regex("\\d{1,6}\\s*[,.;:]\\s*\\d{1,3}(?!\\d)"), " ")
         // 3) отдельные числа. Обрывок из 1-3 цифр, стоящий сразу справа от длинного
         //    числа на той же строке — почти всегда нераспознанная дробная часть
         //    ("57238 42", "7998 166") — отбрасываем целиком
-        val tokens = Regex(r"""\d+""").findAll(work).map { it.value to it.range }.toList()
+        val tokens = Regex("\\d+").findAll(work).map { it.value to it.range }.toList()
         tokens.forEachIndexed { i, (v, rg) ->
             val d = digitsOf(v)
             if (!isValidReading(d)) return@forEachIndexed
@@ -173,21 +173,58 @@ object OcrEngine {
         }
     }
 
-    /** Проходы распознавания: оригинал, ч/б растянутый, инверсия, бинаризация
-     *  и локальная нормализация освещённости (тени и неравномерная засветка LCD). */
+    /**
+     * Локальная нормализация освещённости: кадр делится на свою размытую копию.
+     * Гладкие перепады (тень от руки, градиент засветки) при делении сокращаются
+     * до единицы и исчезают, локальный контраст цифр остаётся.
+     */
+    private fun localNorm(src: Bitmap, radiusFrac: Float): Bitmap {
+        val w = src.width
+        val h = src.height
+        if (w < 24 || h < 16) return src
+        return try {
+            // подложка: уменьшение и обратное растягивание = быстрое размытие
+            val k = radiusFrac.coerceIn(0.02f, 0.5f)
+            val sw = (w * k).roundToInt().coerceAtLeast(2)
+            val sh = (h * k).roundToInt().coerceAtLeast(2)
+            val small = Bitmap.createScaledBitmap(src, sw, sh, true)
+            val blur = Bitmap.createScaledBitmap(small, w, h, true)
+            val bp = IntArray(w * h)
+            blur.getPixels(bp, 0, w, 0, 0, w, h)
+            val sp = IntArray(w * h)
+            src.getPixels(sp, 0, w, 0, 0, w, h)
+            for (i in sp.indices) {
+                val p = sp[i]
+                val v = (Color.red(p) + Color.green(p) + Color.blue(p)) / 3
+                val b = (Color.red(bp[i]) + Color.green(bp[i]) + Color.blue(bp[i])) / 3
+                // деление на подложку с защитой от нуля
+                val n = if (b < 8) 255 else (v * 255 / b).coerceIn(0, 255)
+                sp[i] = Color.rgb(n, n, n)
+            }
+            val out = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+            out.setPixels(sp, 0, w, 0, 0, w, h)
+            out
+        } catch (e: Exception) {
+            src
+        }
+    }
+
+    /** Проходы распознавания: оригинал, ч/б растянутый, инверсия, бинаризация,
+     *  локальная нормализация (тени, неравномерная подсветка LCD), без красной
+     *  дробной части механического счётчика. */
     private fun passes(src: Bitmap): List<Bitmap> {
         val out = mutableListOf(src)
         val scaled = scaleUp(src)
         out.add(toGrayscale(scaled, invert = false))
         out.add(toGrayscale(scaled, invert = true))
         out.add(toBinary(scaled))
-        // нормировка освещённости: крупный радиус убирает тень от руки и
-        // градиент засветки на весь кадр, мелкий — неравномерность подсветки LCD
+        // грубая нормировка (радиус 0.25) — тень от руки и градиент на весь кадр;
+        // тонкая (0.08) — неравномерная подсветка LCD
         val coarse = localNorm(scaled, 0.25f)
         val fine = localNorm(scaled, 0.08f)
-        out.add(coarse)
-        out.add(fine)
-        out.add(localNorm(scaled, 0.08f, invert = true))
+        out.add(toGrayscale(coarse, invert = false))
+        out.add(toGrayscale(fine, invert = false))
+        out.add(toGrayscale(fine, invert = true))
         out.add(toBinary(fine))
         // красная дробная часть механического счётчика — отдельный набор проходов без неё
         redTrim(src)?.let { trimmed ->
@@ -200,6 +237,31 @@ object OcrEngine {
         }
         return out
     }
+
+    /** Доля почти белых пикселей в центре кадра — пересветка стекла даёт блики. */
+    fun glareRatio(src: Bitmap): Float {
+        val w = src.width
+        val h = src.height
+        if (w < 40 || h < 40) return 0f
+        val cw = w / 2
+        val ch = h / 2
+        val x0 = w / 4
+        val y0 = h / 4
+        val px = IntArray(cw * ch)
+        src.getPixels(px, 0, cw, x0, y0, cw, ch)
+        var white = 0
+        for (p in px) {
+            val v = (Color.red(p) + Color.green(p) + Color.blue(p)) / 3
+            if (v >= 250) white++
+        }
+        return white.toFloat() / px.size
+    }
+
+    /** Подсказка для экрана съёмки: null — блик не мешает, иначе текст рекомендации. */
+    fun glareHint(src: Bitmap): String? =
+        if (glareRatio(src) > 0.25f)
+            "Сильный блик на стекле — снимите чуть сбоку, чтобы цифры читались"
+        else null
 
     private fun scaleUp(src: Bitmap): Bitmap {
         // высота строки ~320px даёт ML Kit уверенный захват мелких цифр
@@ -295,43 +357,6 @@ object OcrEngine {
         }
         out.setPixels(pixels, 0, src.width, 0, 0, src.width, src.height)
         return out
-    }
-
-    /** Локальная нормализация освещённости: кадр делится на свою размытую копию.
-     *  Гладкие перепады яркости (тень от руки, неравномерная засветка LCD) при
-     *  делении сокращаются до единицы и исчезают, а локальный контраст цифр
-     *  сохраняется. Подложка — уменьшение и обратное растягивание вместо свёртки:
-     *  на порядок дешевле, а на дисплее результат сравним. */
-    private fun localNorm(src: Bitmap, radiusFrac: Float, invert: Boolean = false): Bitmap {
-        val w = src.width
-        val h = src.height
-        if (w < 8 || h < 8) return src
-        return try {
-            val px = IntArray(w * h)
-            src.getPixels(px, 0, w, 0, 0, w, h)
-            val sw = (w * radiusFrac).roundToInt().coerceIn(2, 256)
-            val sh = (h * radiusFrac).roundToInt().coerceIn(2, 256)
-            val bg = Bitmap.createScaledBitmap(
-                Bitmap.createScaledBitmap(src, sw, sh, true), w, h, true
-            )
-            val bpx = IntArray(w * h)
-            bg.getPixels(bpx, 0, w, 0, 0, w, h)
-            for (i in px.indices) {
-                val p = px[i]
-                val l = (Color.red(p) + Color.green(p) + Color.blue(p)) / 3
-                val q = bpx[i]
-                val b = max(1, (Color.red(q) + Color.green(q) + Color.blue(q)) / 3)
-                // нормировка отношения яркости к локальному фону
-                var v = ((l * 255) / (b + 12)).coerceIn(0, 255)
-                if (invert) v = 255 - v
-                px[i] = Color.rgb(v, v, v)
-            }
-            val out = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
-            out.setPixels(px, 0, w, 0, 0, w, h)
-            out
-        } catch (e: Exception) {
-            src
-        }
     }
 
     // ---------------------------------------------------------------------
@@ -578,10 +603,9 @@ object OcrEngine {
 
     /**
      * Распознавание в два слоя.
-     * Слой 1 — кадры целиком (оригинал, ч/б, инверсия, бинаризация, локальная
-     * нормализация освещённости, без красной дробной части механического
-     * счётчика): даёт строки и грубые варианты; на каждом проходе дополнительно
-     * работает семисегментный декодер цифровых дисплеев.
+     * Слой 1 — кадры целиком (оригинал, ч/б, инверсия, бинаризация, без красной дробной
+     * части механического счётчика): даёт строки и грубые варианты; на каждом проходе
+     * дополнительно работает семисегментный декодер цифровых дисплеев.
      * Слой 2 — каждая найденная строка вырезается из кадра и распознаётся отдельно
      * в крупном масштабе (высота строки ~150px) в трёх вариантах: одна строка крупных
      * цифр ML Kit читает несравнимо надёжнее, чем весь кадр вместе с этикетками.
@@ -778,44 +802,4 @@ object OcrEngine {
         out.setPixels(pixels, 0, src.width, 0, 0, src.width, src.height)
         return out
     }
-
-    // ---------------------------------------------------------------------
-    // Детект блика: пересвеченное пятно на стекле счётчика не восстанавливается
-    // обработкой — контраст цифр под ним физически отсутствует. Подсказка на
-    // экране съёмки помогает переснять кадр чуть сбоку.
-    // ---------------------------------------------------------------------
-
-    /** Доля почти белых пикселей в центральной зоне кадра (0..1). */
-    fun glareRatio(src: Bitmap): Float = try {
-        val w = src.width
-        val h = src.height
-        if (w < 16 || h < 16) 0f
-        else {
-            val x0 = w / 6
-            val x1 = w - w / 6
-            val y0 = h / 6
-            val y1 = h - h / 6
-            var white = 0
-            var total = 0
-            val row = IntArray(w)
-            for (y in y0 until y1) {
-                src.getPixels(row, 0, w, 0, y, w, 1)
-                for (x in x0 until x1) {
-                    val p = row[x]
-                    val v = (Color.red(p) + Color.green(p) + Color.blue(p)) / 3
-                    total++
-                    if (v >= 246) white++
-                }
-            }
-            if (total == 0) 0f else white.toFloat() / total
-        }
-    } catch (e: Exception) {
-        0f
-    }
-
-    /** Подсказка о блике: текст для баннера на экране съёмки либо null. */
-    fun glareHint(src: Bitmap): String? =
-        if (glareRatio(src) > 0.08f)
-            "Сильный блик на стекле — снимите чуть сбоку или загородите свет рукой"
-        else null
 }
