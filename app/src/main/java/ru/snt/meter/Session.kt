@@ -1,0 +1,53 @@
+package ru.snt.meter
+
+import java.io.File
+
+/** Состояние текущего сеанса снятия показаний. */
+object Session {
+    var plot: Int = 0
+    var tariff: Int = 1
+    var manual: Boolean = false
+
+    /** Флаг: открыть выбор участка при возврате на главный экран (ввод следующих данных). */
+    var autoPick: Boolean = false
+
+    /** Снимок целиком (копия в кэше): то, что попало в кадр или из галереи. */
+    var pendingSourceFile: File? = null
+    /** Обрезанный фрагмент для подтверждения. */
+    var pendingCropBitmap: android.graphics.Bitmap? = null
+    /** Варианты распознавания. */
+    var pendingCandidates: List<String> = emptyList()
+    /** Лучший вариант. */
+    var pendingBest: String? = null
+
+    data class Step(
+        val label: String,
+        var value: String? = null,
+        var photoFile: File? = null,
+        var fromGallery: Boolean = false
+    )
+
+    val results = androidx.compose.runtime.mutableStateListOf<Step>()
+
+    /** Последняя сохранённая запись — для экрана результата. */
+    var lastSaved: Reading? = null
+
+    val labels: List<String>
+        get() = if (tariff == 2) listOf("Т1", "Т2", "Сумма") else listOf("Показание")
+
+    fun reset() {
+        pendingSourceFile = null
+        pendingCropBitmap = null
+        pendingCandidates = emptyList()
+        pendingBest = null
+        results.clear()
+        manual = false
+    }
+
+    fun initSteps(values: List<String?>? = null) {
+        results.clear()
+        labels.forEachIndexed { i, label ->
+            results.add(Step(label, values?.getOrNull(i)))
+        }
+    }
+}
