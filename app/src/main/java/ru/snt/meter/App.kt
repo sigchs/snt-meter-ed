@@ -20,6 +20,8 @@ import androidx.compose.ui.platform.LocalContext
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withContext
 import ru.snt.meter.ui.*
 
 sealed class Screen {
@@ -77,18 +79,34 @@ private fun AppBody() {
     // автоочистка записей старше трёх месяцев при запуске
     LaunchedEffect(Unit) { Repo.cleanup(context) }
 
+    /** Кроп по автозоне для снимка без экрана обрезки (ручной режим, страховка при сохранении). */
+    fun autoCropOf(file: java.io.File): android.graphics.Bitmap? = runCatching {
+        ImageUtils.decodeDownscaled(file)?.let { bmp ->
+            OcrEngine.detectZone(bmp)?.let { z -> ImageUtils.cropBitmap(bmp, z) } ?: bmp
+        }
+    }.getOrNull()
+
     fun saveReading(ctx: Context) {
         val steps = Session.results
         val t1 = steps.getOrNull(0)?.value
         val t2 = if (Session.tariff == 2) steps.getOrNull(1)?.value else null
         val sum = if (Session.tariff == 2) steps.getOrNull(2)?.value else t1
+        // страховка: фото шага есть, а кроп ещё не построен — досоздаём перед сохранением
+        steps.forEachIndexed { i, s ->
+            if (s.crop == null && s.photoFile != null) {
+                val crop = runBlocking {
+                    withContext(Dispatchers.IO) { autoCropOf(s.photoFile!!) }
+                }
+                if (crop != null) Session.results[i] = Session.results[i].copy(crop = crop)
+            }
+        }
         // имена фото в альбоме: "уч 5, Т1.jpg" / "уч 5, Т2.jpg" / "уч 5, Сумма.jpg"
         val photos = mutableListOf<java.io.File>()
         val crops = mutableListOf<android.graphics.Bitmap?>()
         steps.forEachIndexed { i, s ->
             s.photoFile?.let { f ->
                 val lbl = if (Session.tariff == 2) s.label else "Сумма"
-                PhotoSaver.saveToAlbum(ctx, f, baseName = "уч " + Session.plot + ", " + lbl)
+                runCatching { PhotoSaver.saveToAlbum(ctx, f, baseName = "уч " + Session.plot + ", " + lbl) }
                 photos.add(f)
                 crops.add(s.crop)
             }
@@ -103,6 +121,16 @@ private fun AppBody() {
             val i = step.coerceIn(0, Session.results.size - 1)
             val s = Session.results[i]
             Session.results[i] = s.copy(photoFile = file, fromGallery = fromGallery)
+            // в ручном режиме экран кропа не открывается: кроп строим по автозоне в фоне
+            scope.launch {
+                val crop = withContext(Dispatchers.IO) { autoCropOf(file) }
+                if (crop != null) {
+                    val cur = Session.results.getOrNull(i)
+                    if (cur != null && cur.photoFile == file && cur.crop == null) {
+                        Session.results[i] = cur.copy(crop = crop)
+                    }
+                }
+            }
             // после снимка с камеры возвращаемся к списку шагов
             if (backStack.lastOrNull() is Screen.Camera) pop()
         } else {
