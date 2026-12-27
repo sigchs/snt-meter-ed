@@ -2,18 +2,15 @@ package ru.snt.meter.ui
 
 import android.graphics.Bitmap
 import android.graphics.Rect
+import android.widget.Toast
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
-import androidx.compose.foundation.background
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.calculateCentroid
 import androidx.compose.foundation.gestures.calculatePan
 import androidx.compose.foundation.gestures.calculateZoom
-import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.*
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -24,10 +21,9 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.Stroke
-import androidx.compose.ui.input.pointer.pointerInput
-import androidx.compose.ui.input.pointer.positionChange
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntSize
@@ -40,14 +36,9 @@ import kotlin.math.min
 import kotlin.math.roundToInt
 
 /**
- * Экран обрезки показаний. Рамка зоны хранится в пикселях снимка, зум — только
- * визуальный слой поверх картинки, поэтому на результат распознавания он не влияет.
- * Два пальца — зум 1x..8x вокруг центра щипка, один палец при увеличении —
- * панорамирование, один палец на 1x — рисование рамки. Тап по плашке зума
- * или двойной тап — сброс к 1x.
- *
- * photoFile — исходный снимок шага; autoZone — заранее вычисленная зона
- * (может быть null, тогда зона ищется здесь); onConfirm возвращает кроп.
+ * Экран обрезки: рамка зоны показаний, зум и панорамирование.
+ * Рамка хранится в пикселях снимка — зум влияет только на отображение,
+ * на результат распознавания он не влияет.
  */
 @Composable
 fun CropScreen(
@@ -56,23 +47,18 @@ fun CropScreen(
     onConfirm: (Bitmap) -> Unit,
     onCancel: () -> Unit
 ) {
+    val context = LocalContext.current
     val bitmap = remember(photoFile) { ImageUtils.decodeDownscaled(photoFile) }
     if (bitmap == null) {
-        LaunchedEffect(Unit) { onCancel() }
-        Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-            CircularProgressIndicator()
+        LaunchedEffect(photoFile) {
+            Toast.makeText(context, "Не удалось открыть фото", Toast.LENGTH_SHORT).show()
+            onCancel()
         }
         return
     }
 
-    var zone by remember(bitmap) {
-        mutableStateOf(
-            autoZone?.let {
-                GeomRect(it.left.toFloat(), it.top.toFloat(), it.right.toFloat(), it.bottom.toFloat())
-            }
-        )
-    }
-    var searching by remember { mutableStateOf(zone == null) }
+    var zone by remember(photoFile) { mutableStateOf<GeomRect?>(null) }
+    var searching by remember { mutableStateOf(true) }
     var dragPoints by remember { mutableStateOf(listOf<Offset>()) }
     var manualCrop by remember { mutableStateOf<GeomRect?>(null) }
     var boxSize by remember { mutableStateOf(IntSize.Zero) }
@@ -80,20 +66,25 @@ fun CropScreen(
     // счётчик перезапусков автопоиска: кнопка «Автозона» пробует снова
     var zoneAttempt by remember { mutableStateOf(0) }
 
-    // зум и панорамирование
-    var zoom by remember(bitmap) { mutableStateOf(1f) }
-    var offset by remember(bitmap) { mutableStateOf(Offset.Zero) }
+    // зум и панорамирование: визуальный слой, координаты рамки хранятся в пикселях снимка
+    var zoom by remember(photoFile) { mutableStateOf(1f) }
+    var offset by remember(photoFile) { mutableStateOf(Offset.Zero) }
 
     val frameColor = Color(0xFFB39DDB)
 
     LaunchedEffect(bitmap, zoneAttempt) {
-        if (zone == null) {
-            searching = true
-            zone = OcrEngine.detectZone(bitmap)?.let {
+        searching = true
+        zone = if (zoneAttempt == 0 && autoZone != null) {
+            GeomRect(
+                autoZone.left.toFloat(), autoZone.top.toFloat(),
+                autoZone.right.toFloat(), autoZone.bottom.toFloat()
+            )
+        } else {
+            OcrEngine.detectZone(bitmap)?.let {
                 GeomRect(it.left.toFloat(), it.top.toFloat(), it.right.toFloat(), it.bottom.toFloat())
             }
-            searching = false
         }
+        searching = false
     }
 
     Column(modifier = Modifier.fillMaxSize().padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -124,8 +115,14 @@ fun CropScreen(
                                 if (z != 1f) {
                                     val newScale = (zoom * z).coerceIn(1f, 8f)
                                     val c = event.calculateCentroid(useCurrent = true)
+                                    val fit = fitScale(bitmap, boxSize)
+                                    val base = Offset(
+                                        (boxSize.width - bitmap.width * fit) / 2f,
+                                        (boxSize.height - bitmap.height * fit) / 2f
+                                    )
                                     // точка под центром жеста остаётся под ним
-                                    offset = c - (c - offset) * (newScale / oldScale)
+                                    val rel = c - base
+                                    offset = rel - (rel - offset) * (newScale / oldScale)
                                     zoom = newScale
                                 }
                                 offset += pan
@@ -151,18 +148,12 @@ fun CropScreen(
                         }
                     }
                 }
-                .pointerInput(bitmap) {
-                    detectTapGestures(
-                        onDoubleTap = { zoom = 1f; offset = Offset.Zero }
-                    )
-                }
         ) {
             val fit = fitScale(bitmap, boxSize)
             val dx = (boxSize.width - bitmap.width * fit) / 2f
             val dy = (boxSize.height - bitmap.height * fit) / 2f
 
-            // снимок: зум сделан прямым размером (масштаб от левого верхнего угла,
-            // совпадает с поведением якоря (0,0) — без graphicsLayer)
+            // снимок: зум — прямым размером снимка, якорь — центр вписывания
             Image(
                 bitmap = bitmap.asImageBitmap(),
                 contentDescription = null,
@@ -206,18 +197,16 @@ fun CropScreen(
             }
 
             // индикатор зума: тап сбрасывает к 1x
-            Box(
-                modifier = Modifier
-                    .align(Alignment.BottomEnd)
-                    .padding(8.dp)
-                    .background(Color(0xFF2A2636).copy(alpha = 0.85f), RoundedCornerShape(8.dp))
-                    .clickable { zoom = 1f; offset = Offset.Zero }
-                    .padding(horizontal = 10.dp, vertical = 6.dp)
+            Surface(
+                onClick = { zoom = 1f; offset = Offset.Zero },
+                shape = MaterialTheme.shapes.small,
+                color = MaterialTheme.colorScheme.surface.copy(alpha = 0.85f),
+                modifier = Modifier.align(Alignment.BottomEnd).padding(8.dp)
             ) {
                 Text(
                     if (zoom == 1f) "1x" else "%.1fx".format(zoom),
                     style = MaterialTheme.typography.labelMedium,
-                    color = Color.White
+                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
                 )
             }
         }
@@ -240,12 +229,12 @@ fun CropScreen(
         Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             OutlinedButton(
                 onClick = { manualCrop = null; dragPoints = emptyList(); zoneAttempt++ },
-                enabled = !busy && !searching,
+                enabled = !busy,
                 modifier = Modifier.weight(1f)
             ) { Text("Автозона") }
             OutlinedButton(
                 onClick = { zone = null; manualCrop = null; dragPoints = emptyList() },
-                enabled = !busy && !searching,
+                enabled = !busy,
                 modifier = Modifier.weight(1f)
             ) { Text("Сброс") }
             Button(
