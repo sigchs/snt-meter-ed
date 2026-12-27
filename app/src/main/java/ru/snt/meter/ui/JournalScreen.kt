@@ -134,14 +134,14 @@ fun JournalScreen(modifier: Modifier = Modifier) {
 @Composable
 private fun JournalRow(r: Reading, onOpen: () -> Unit) {
     val context = LocalContext.current
-    val cropFile = remember(r.id) {
-        r.photos.firstOrNull { it.contains("crop") }?.let { name ->
-            File(File(File(context.filesDir, "months"), r.month), name)
-        }?.takeIf { it.exists() }
+    // все кропы записи: у двухтарифного счётчика их три (Т1, Т2, Сумма)
+    val cropFiles = remember(r.id, r.photos) {
+        val dir = File(File(context.filesDir, "months"), r.month)
+        r.photos.filter { it.contains("crop") }.map { File(dir, it) }.filter { it.exists() }
     }
-    var thumb by remember(r.id) { mutableStateOf<android.graphics.Bitmap?>(null) }
-    LaunchedEffect(cropFile) {
-        cropFile?.let { thumb = ImageUtils.decodeDownscaled(it) }
+    var thumbs by remember(r.id) { mutableStateOf<List<android.graphics.Bitmap>>(emptyList()) }
+    LaunchedEffect(cropFiles) {
+        thumbs = cropFiles.mapNotNull { ImageUtils.decodeDownscaled(it) }
     }
 
     Row(
@@ -150,23 +150,32 @@ private fun JournalRow(r: Reading, onOpen: () -> Unit) {
             .padding(vertical = 10.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
-        thumb?.let { bmp ->
-            Image(
-                bitmap = bmp.asImageBitmap(),
-                contentDescription = "Кроп показания",
-                modifier = Modifier.size(56.dp),
-                contentScale = ContentScale.Crop
-            )
-        } ?: Box(
-            modifier = Modifier.size(56.dp)
-                .background(MaterialTheme.colorScheme.surfaceVariant),
-            contentAlignment = Alignment.Center
-        ) {
-            Text(
-                "нет\nфото",
-                style = MaterialTheme.typography.labelSmall,
-                color = MaterialTheme.colorScheme.outline
-            )
+        if (thumbs.isEmpty()) {
+            Box(
+                modifier = Modifier.size(56.dp)
+                    .background(MaterialTheme.colorScheme.surfaceVariant),
+                contentAlignment = Alignment.Center
+            ) {
+                Text(
+                    "нет\nфото",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.outline
+                )
+            }
+        } else {
+            // миниатюры всех кропов подряд; при трёх штуках (двухтарифный)
+            // размер уменьшен, чтобы ряд помещался в строку списка
+            val side = if (thumbs.size > 2) 46.dp else 56.dp
+            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                thumbs.take(3).forEach { bmp ->
+                    Image(
+                        bitmap = bmp.asImageBitmap(),
+                        contentDescription = "Кроп показания",
+                        modifier = Modifier.size(side),
+                        contentScale = ContentScale.Crop
+                    )
+                }
+            }
         }
         Spacer(Modifier.width(12.dp))
         Column(modifier = Modifier.weight(1f)) {
@@ -199,26 +208,49 @@ private fun EditReadingDialog(
         val dir = File(File(context.filesDir, "months"), reading.month)
         reading.photos.filter { it.contains("crop") }.map { File(dir, it) }.filter { it.exists() }
     }
+    // подписи кропов: порядок сохранения совпадает с порядком шагов съёмки
+    val previewLabels = if (reading.tariff == 2) listOf("Т1", "Т2", "Сумма") else listOf("Показание")
 
     AlertDialog(
         onDismissRequest = onDismiss,
         title = { Text("Участок No " + reading.plot) },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                cropFiles.firstOrNull()?.let { f ->
-                    CropPreview(f)
+                // предпросмотр кропов с подписями: у двухтарифного — до трёх в ряд,
+                // у однотарифного — один крупный
+                if (reading.tariff == 2) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        cropFiles.take(3).forEachIndexed { i, f ->
+                            Column(
+                                modifier = Modifier.weight(1f),
+                                horizontalAlignment = Alignment.CenterHorizontally
+                            ) {
+                                CropPreview(f, height = 80.dp)
+                                Text(
+                                    previewLabels.getOrElse(i) { "" },
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.outline
+                                )
+                            }
+                        }
+                    }
+                } else {
+                    cropFiles.firstOrNull()?.let { f -> CropPreview(f, height = 160.dp) }
                 }
                 OutlinedTextField(value = if (reading.tariff == 2) t1.value else sum.value,
                     onValueChange = {
                         if (reading.tariff == 2) t1.value = it.filter { c -> c.isDigit() }
                         else sum.value = it.filter { c -> c.isDigit() }
                     },
-                    label = { Text(if (reading.tariff == 2) "T1" else "Показание") },
+                    label = { Text(if (reading.tariff == 2) "Т1" else "Показание") },
                     singleLine = true)
                 if (reading.tariff == 2) {
                     OutlinedTextField(value = t2.value,
                         onValueChange = { t2.value = it.filter { c -> c.isDigit() } },
-                        label = { Text("T2") }, singleLine = true)
+                        label = { Text("Т2") }, singleLine = true)
                     OutlinedTextField(value = sum.value,
                         onValueChange = { sum.value = it.filter { c -> c.isDigit() } },
                         label = { Text("Сумма") }, singleLine = true)
@@ -255,14 +287,14 @@ private fun EditReadingDialog(
 
 /** Миниатюра-предпросмотр кропа в диалоге редактирования. */
 @Composable
-private fun CropPreview(file: File) {
+private fun CropPreview(file: File, height: androidx.compose.ui.unit.Dp) {
     var bmp by remember(file) { mutableStateOf<android.graphics.Bitmap?>(null) }
     LaunchedEffect(file) { bmp = ImageUtils.decodeDownscaled(file) }
     bmp?.let { b ->
         Image(
             bitmap = b.asImageBitmap(),
             contentDescription = "Кроп показания",
-            modifier = Modifier.fillMaxWidth().height(160.dp),
+            modifier = Modifier.fillMaxWidth().height(height),
             contentScale = ContentScale.FillWidth
         )
     }
