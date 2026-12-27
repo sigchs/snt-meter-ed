@@ -131,7 +131,7 @@ object Repo {
     private fun saveCropBitmap(dir: File, id: Long, i: Int, bmp: android.graphics.Bitmap): String? =
         runCatching {
             val maxSide = 720
-            val k = maxSide.toFloat() / max(bmp.width, bmp.height, 1)
+            val k = maxSide.toFloat() / maxOf(bmp.width, bmp.height, 1)
             val scaled = if (k < 1f) android.graphics.Bitmap.createScaledBitmap(
                 bmp,
                 (bmp.width * k).roundToInt().coerceAtLeast(1),
