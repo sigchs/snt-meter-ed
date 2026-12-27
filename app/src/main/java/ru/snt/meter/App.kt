@@ -20,8 +20,6 @@ import androidx.compose.ui.platform.LocalContext
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.runBlocking
-import kotlinx.coroutines.withContext
 import ru.snt.meter.ui.*
 
 sealed class Screen {
@@ -79,36 +77,45 @@ private fun AppBody() {
     // автоочистка записей старше трёх месяцев при запуске
     LaunchedEffect(Unit) { Repo.cleanup(context) }
 
-    /** Кроп по автозоне для снимка без экрана обрезки (ручной режим, страховка при сохранении). */
-    fun autoCropOf(file: java.io.File): android.graphics.Bitmap? = runCatching {
-        ImageUtils.decodeDownscaled(file)?.let { bmp ->
-            OcrEngine.detectZone(bmp)?.let { z -> ImageUtils.cropBitmap(bmp, z) } ?: bmp
+    /**
+     * Строит кроп снимка по автозоне показаний. Suspend: detectZone требует корутины.
+     * Любая ошибка -> null без падения.
+     */
+    suspend fun autoCropOf(file: java.io.File): android.graphics.Bitmap? {
+        return kotlinx.coroutines.withContext(Dispatchers.IO) {
+            runCatching {
+                val bmp = ImageUtils.decodeDownscaled(file) ?: return@runCatching null
+                val rect = OcrEngine.detectZone(bmp) ?: return@runCatching null
+                ImageUtils.cropBitmap(bmp, rect)
+            }.getOrNull()
         }
-    }.getOrNull()
+    }
 
     fun saveReading(ctx: Context) {
         val steps = Session.results
         val t1 = steps.getOrNull(0)?.value
         val t2 = if (Session.tariff == 2) steps.getOrNull(1)?.value else null
         val sum = if (Session.tariff == 2) steps.getOrNull(2)?.value else t1
-        // страховка: фото шага есть, а кроп ещё не построен — досоздаём перед сохранением
-        steps.forEachIndexed { i, s ->
-            if (s.crop == null && s.photoFile != null) {
-                val crop = runBlocking {
-                    withContext(Dispatchers.IO) { autoCropOf(s.photoFile!!) }
-                }
-                if (crop != null) Session.results[i] = Session.results[i].copy(crop = crop)
-            }
-        }
         // имена фото в альбоме: "уч 5, Т1.jpg" / "уч 5, Т2.jpg" / "уч 5, Сумма.jpg"
         val photos = mutableListOf<java.io.File>()
         val crops = mutableListOf<android.graphics.Bitmap?>()
         steps.forEachIndexed { i, s ->
             s.photoFile?.let { f ->
+                var crop = s.crop
+                // страховка: кроп не успел построиться в фоне — досоздаём здесь
+                if (crop == null) {
+                    crop = kotlinx.coroutines.runBlocking { autoCropOf(f) }
+                    val cur = Session.results.getOrNull(i)
+                    if (cur != null && cur.photoFile == f) {
+                        Session.results[i] = cur.copy(crop = crop)
+                    }
+                }
                 val lbl = if (Session.tariff == 2) s.label else "Сумма"
-                runCatching { PhotoSaver.saveToAlbum(ctx, f, baseName = "уч " + Session.plot + ", " + lbl) }
+                runCatching {
+                    PhotoSaver.saveToAlbum(ctx, f, baseName = "уч " + Session.plot + ", " + lbl)
+                }
                 photos.add(f)
-                crops.add(s.crop)
+                crops.add(crop)
             }
         }
         val rec = Repo.add(ctx, Session.plot, Session.tariff, t1, t2, sum, photos, crops)
@@ -121,11 +128,12 @@ private fun AppBody() {
             val i = step.coerceIn(0, Session.results.size - 1)
             val s = Session.results[i]
             Session.results[i] = s.copy(photoFile = file, fromGallery = fromGallery)
-            // в ручном режиме экран кропа не открывается: кроп строим по автозоне в фоне
+            // кроп в ручном режиме строим в фоне по автозоне — экран обрезки не открываем
             scope.launch {
-                val crop = withContext(Dispatchers.IO) { autoCropOf(file) }
+                val crop = autoCropOf(file)
                 if (crop != null) {
                     val cur = Session.results.getOrNull(i)
+                    // применяем только если это ещё тот же шаг и то же фото
                     if (cur != null && cur.photoFile == file && cur.crop == null) {
                         Session.results[i] = cur.copy(crop = crop)
                     }
