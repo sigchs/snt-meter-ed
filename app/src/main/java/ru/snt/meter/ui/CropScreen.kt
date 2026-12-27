@@ -2,9 +2,10 @@ package ru.snt.meter.ui
 
 import android.graphics.Bitmap
 import android.graphics.Rect
-import android.widget.Toast
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.calculateCentroid
@@ -21,68 +22,65 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.input.pointer.positionChange
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.onSizeChanged
-import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
+import java.io.File
 import ru.snt.meter.ImageUtils
 import ru.snt.meter.OcrEngine
-import java.io.File
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.roundToInt
 
 /**
- * Экран обрезки: рамка зоны показаний, зум и панорамирование.
- * Рамка хранится в пикселях снимка — зум влияет только на отображение,
- * на результат распознавания он не влияет.
+ * Экран обрезки: авто-зона из OcrEngine с возможностью обвести рамку пальцем,
+ * зум щипком (1x..8x) и панорамирование при увеличенном кадре.
+ * Рамка хранится в долях снимка (0..1), поэтому зум на результат не влияет.
  */
 @Composable
 fun CropScreen(
     photoFile: File,
-    autoZone: Rect?,
+    autoZone: GeomRect?,
     onConfirm: (Bitmap) -> Unit,
     onCancel: () -> Unit
 ) {
-    val context = LocalContext.current
-    val bitmap = remember(photoFile) { ImageUtils.decodeDownscaled(photoFile) }
-    if (bitmap == null) {
-        LaunchedEffect(photoFile) {
-            Toast.makeText(context, "Не удалось открыть фото", Toast.LENGTH_SHORT).show()
-            onCancel()
-        }
-        return
+    var bmp by remember(photoFile) { mutableStateOf<Bitmap?>(null) }
+    var failed by remember(photoFile) { mutableStateOf(false) }
+    LaunchedEffect(photoFile) {
+        bmp = ImageUtils.decodeDownscaled(photoFile)
+        failed = bmp == null
     }
 
     var zone by remember(photoFile) { mutableStateOf<GeomRect?>(null) }
     var searching by remember { mutableStateOf(true) }
     var dragPoints by remember { mutableStateOf(listOf<Offset>()) }
-    var manualCrop by remember { mutableStateOf<GeomRect?>(null) }
+    var manualCrop by remember(photoFile) { mutableStateOf<GeomRect?>(autoZone) }
     var boxSize by remember { mutableStateOf(IntSize.Zero) }
     var busy by remember { mutableStateOf(false) }
-    // счётчик перезапусков автопоиска: кнопка «Автозона» пробует снова
-    var zoneAttempt by remember { mutableStateOf(0) }
+    var zoneAttempt by remember(photoFile) { mutableStateOf(0) }
 
-    // зум и панорамирование: визуальный слой, координаты рамки хранятся в пикселях снимка
+    // зум и панорамирование — только визуальный слой
     var zoom by remember(photoFile) { mutableStateOf(1f) }
     var offset by remember(photoFile) { mutableStateOf(Offset.Zero) }
 
     val frameColor = Color(0xFFB39DDB)
 
-    LaunchedEffect(bitmap, zoneAttempt) {
+    LaunchedEffect(bmp, zoneAttempt) {
+        val b = bmp ?: return@LaunchedEffect
         searching = true
-        zone = if (zoneAttempt == 0 && autoZone != null) {
+        val z = OcrEngine.detectZone(b)
+        zone = z?.let {
             GeomRect(
-                autoZone.left.toFloat(), autoZone.top.toFloat(),
-                autoZone.right.toFloat(), autoZone.bottom.toFloat()
+                it.left.toFloat() / b.width,
+                it.top.toFloat() / b.height,
+                it.right.toFloat() / b.width,
+                it.bottom.toFloat() / b.height
             )
-        } else {
-            OcrEngine.detectZone(bitmap)?.let {
-                GeomRect(it.left.toFloat(), it.top.toFloat(), it.right.toFloat(), it.bottom.toFloat())
-            }
         }
         searching = false
     }
@@ -95,124 +93,44 @@ fun CropScreen(
                 .fillMaxWidth()
                 .weight(1f)
                 .onSizeChanged { boxSize = it }
-                .pointerInput(bitmap) {
-                    awaitEachGesture {
-                        val down = awaitFirstDown(requireUnconsumed = false)
-                        var drawing = false
-                        var zooming = false
-                        dragPoints = listOf(down.position)
-                        do {
-                            val event = awaitPointerEvent()
-                            val pressed = event.changes.filter { it.pressed }
-                            if (pressed.size >= 2) {
-                                // щипок: зум вокруг точки между пальцами + сдвиг
-                                zooming = true
-                                drawing = false
-                                dragPoints = emptyList()
-                                val oldScale = zoom
-                                val z = event.calculateZoom()
-                                val pan = event.calculatePan()
-                                if (z != 1f) {
-                                    val newScale = (zoom * z).coerceIn(1f, 8f)
-                                    val c = event.calculateCentroid(useCurrent = true)
-                                    val fit = fitScale(bitmap, boxSize)
-                                    val base = Offset(
-                                        (boxSize.width - bitmap.width * fit) / 2f,
-                                        (boxSize.height - bitmap.height * fit) / 2f
-                                    )
-                                    // точка под центром жеста остаётся под ним
-                                    val rel = c - base
-                                    offset = rel - (rel - offset) * (newScale / oldScale)
-                                    zoom = newScale
-                                }
-                                offset += pan
-                                offset = clampOffset(offset, boxSize, bitmap, zoom)
-                                event.changes.forEach { it.consume() }
-                            } else if (pressed.size == 1) {
-                                val ch = pressed[0]
-                                if (zooming || zoom > 1f) {
-                                    // один палец при увеличенном кадре — панорамирование
-                                    offset += ch.positionChange()
-                                    offset = clampOffset(offset, boxSize, bitmap, zoom)
-                                    ch.consume()
-                                } else {
-                                    // один палец на 1x — рисование рамки
-                                    drawing = true
-                                    dragPoints = dragPoints + ch.position
-                                    ch.consume()
-                                }
-                            }
-                        } while (event.changes.any { it.pressed })
-                        if (drawing && dragPoints.size > 2) {
-                            manualCrop = boundsOf(dragPoints)
-                        }
-                    }
-                }
         ) {
-            val fit = fitScale(bitmap, boxSize)
-            val dx = (boxSize.width - bitmap.width * fit) / 2f
-            val dy = (boxSize.height - bitmap.height * fit) / 2f
-
-            // снимок: зум — прямым размером снимка, якорь — центр вписывания
-            Image(
-                bitmap = bitmap.asImageBitmap(),
-                contentDescription = null,
-                contentScale = ContentScale.FillBounds,
-                modifier = Modifier
-                    .offset { IntOffset((dx + offset.x).roundToInt(), (dy + offset.y).roundToInt()) }
-                    .size(
-                        with(LocalDensity.current) { (bitmap.width * fit * zoom).toDp() },
-                        with(LocalDensity.current) { (bitmap.height * fit * zoom).toDp() }
-                    )
-            )
-
-            Canvas(modifier = Modifier.fillMaxSize()) {
-                fun toScreen(r: GeomRect): GeomRect = GeomRect(
-                    left = r.left * fit * zoom + dx + offset.x,
-                    top = r.top * fit * zoom + dy + offset.y,
-                    right = r.right * fit * zoom + dx + offset.x,
-                    bottom = r.bottom * fit * zoom + dy + offset.y
-                )
-                val shown = if (dragPoints.size > 2) null else (manualCrop ?: zone)
-                if (shown != null) {
-                    val sr = toScreen(shown)
-                    drawRect(frameColor.copy(alpha = 0.10f), topLeft = sr.topLeft, size = sr.size)
-                    drawRect(frameColor, topLeft = sr.topLeft, size = sr.size,
-                        style = Stroke(width = 12.dp.toPx()))
-                    drawRect(Color.White, topLeft = sr.topLeft, size = sr.size,
-                        style = Stroke(width = 3.dp.toPx()))
+            val b = bmp
+            when {
+                failed -> Box(
+                    Modifier.fillMaxSize(),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text("Не удалось открыть фото", color = MaterialTheme.colorScheme.error)
                 }
-                if (dragPoints.size > 1) {
-                    for (i in 0 until dragPoints.size - 1) {
-                        drawLine(frameColor, dragPoints[i], dragPoints[i + 1],
-                            strokeWidth = 10.dp.toPx(), cap = StrokeCap.Round)
-                    }
+                b == null -> Box(
+                    Modifier.fillMaxSize(),
+                    contentAlignment = Alignment.Center
+                ) {
+                    CircularProgressIndicator()
                 }
-            }
-
-            if (searching || busy) {
-                CircularProgressIndicator(
-                    modifier = Modifier.align(Alignment.Center).size(44.dp)
-                )
-            }
-
-            // индикатор зума: тап сбрасывает к 1x
-            Surface(
-                onClick = { zoom = 1f; offset = Offset.Zero },
-                shape = MaterialTheme.shapes.small,
-                color = MaterialTheme.colorScheme.surface.copy(alpha = 0.85f),
-                modifier = Modifier.align(Alignment.BottomEnd).padding(8.dp)
-            ) {
-                Text(
-                    if (zoom == 1f) "1x" else "%.1fx".format(zoom),
-                    style = MaterialTheme.typography.labelMedium,
-                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
+                else -> CropStage(
+                    bitmap = b,
+                    boxSize = boxSize,
+                    zoom = zoom,
+                    offset = offset,
+                    frameColor = frameColor,
+                    searching = searching,
+                    busy = busy,
+                    zone = zone,
+                    manualCrop = manualCrop,
+                    dragPoints = dragPoints,
+                    onZone = { zone = it },
+                    onManualCrop = { manualCrop = it },
+                    onZoom = { z, off -> zoom = z; offset = off },
+                    onDrag = { pts -> dragPoints = pts },
+                    onBusy = { busy = it }
                 )
             }
         }
 
         Text(
             when {
+                failed -> ""
                 searching -> "Ищем зону показаний…"
                 zone == null && manualCrop == null -> "Зону найти не удалось — обведите цифры пальцем"
                 else -> "Рамка установлена. Можно обвести область заново."
@@ -229,41 +147,197 @@ fun CropScreen(
         Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             OutlinedButton(
                 onClick = { manualCrop = null; dragPoints = emptyList(); zoneAttempt++ },
-                enabled = !busy,
+                enabled = !busy && bmp != null,
                 modifier = Modifier.weight(1f)
             ) { Text("Автозона") }
             OutlinedButton(
                 onClick = { zone = null; manualCrop = null; dragPoints = emptyList() },
-                enabled = !busy,
+                enabled = !busy && bmp != null,
                 modifier = Modifier.weight(1f)
             ) { Text("Сброс") }
             Button(
                 onClick = {
-                    val fit = fitScale(bitmap, boxSize)
-                    val dx = (boxSize.width - bitmap.width * fit) / 2f
-                    val dy = (boxSize.height - bitmap.height * fit) / 2f
-                    fun toImage(p: Offset): Offset = Offset(
-                        (p.x - dx - offset.x) / (fit * zoom),
-                        (p.y - dy - offset.y) / (fit * zoom)
-                    )
+                    val b = bmp ?: return@Button
                     val sel = manualCrop ?: zone
                     val cropped = if (sel != null) {
-                        val tl = toImage(Offset(sel.left, sel.top))
-                        val br = toImage(Offset(sel.right, sel.bottom))
-                        val r = Rect(
-                            tl.x.roundToInt(), tl.y.roundToInt(),
-                            br.x.roundToInt(), br.y.roundToInt()
-                        )
-                        ImageUtils.cropBitmap(bitmap, r)
-                    } else bitmap
+                        val left = (sel.left * b.width).roundToInt()
+                            .coerceIn(0, b.width - 1)
+                        val top = (sel.top * b.height).roundToInt()
+                            .coerceIn(0, b.height - 1)
+                        val right = (sel.right * b.width).roundToInt()
+                            .coerceIn(left + 1, b.width)
+                        val bottom = (sel.bottom * b.height).roundToInt()
+                            .coerceIn(top + 1, b.height)
+                        ImageUtils.cropBitmap(b, Rect(left, top, right, bottom))
+                    } else b
                     busy = true
                     onConfirm(cropped)
                 },
-                enabled = !searching && !busy,
+                enabled = !searching && !busy && bmp != null && (manualCrop != null || zone != null),
                 modifier = Modifier.weight(1f)
             ) { Text("Распознать") }
         }
         OutlinedButton(onClick = onCancel, modifier = Modifier.fillMaxWidth()) { Text("Отмена") }
+    }
+}
+
+/** Кадр с жестами зума/панорамирования и рамкой зоны. */
+@Composable
+private fun CropStage(
+    bitmap: Bitmap,
+    boxSize: IntSize,
+    zoom: Float,
+    offset: Offset,
+    frameColor: Color,
+    searching: Boolean,
+    busy: Boolean,
+    zone: GeomRect?,
+    manualCrop: GeomRect?,
+    dragPoints: List<Offset>,
+    onZone: (GeomRect?) -> Unit,
+    onManualCrop: (GeomRect?) -> Unit,
+    onZoom: (Float, Offset) -> Unit,
+    onDrag: (List<Offset>) -> Unit,
+    onBusy: (Boolean) -> Unit
+) {
+    Box(modifier = Modifier.fillMaxSize()) {
+        val fit = fitScale(bitmap, boxSize)
+        val dx = (boxSize.width - bitmap.width * fit) / 2f
+        val dy = (boxSize.height - bitmap.height * fit) / 2f
+
+        Image(
+            bitmap = bitmap.asImageBitmap(),
+            contentDescription = null,
+            contentScale = ContentScale.FillBounds,
+            modifier = Modifier
+                .offset { IntOffset((dx + offset.x).roundToInt(), (dy + offset.y).roundToInt()) }
+                .size(
+                    with(LocalDensity.current) { (bitmap.width * fit * zoom).toDp() },
+                    with(LocalDensity.current) { (bitmap.height * fit * zoom).toDp() }
+                )
+        )
+
+        Canvas(modifier = Modifier.fillMaxSize()) {
+            fun toScreen(p: Offset): Offset = Offset(
+                p.x * fit * zoom + dx + offset.x,
+                p.y * fit * zoom + dy + offset.y
+            )
+            val shown = if (dragPoints.size > 2) null else (manualCrop ?: zone)
+            if (shown != null) {
+                val tl = toScreen(Offset(shown.left, shown.top))
+                val br = toScreen(Offset(shown.right, shown.bottom))
+                val r = GeomRect(tl.x, tl.y, br.x, br.y)
+                drawRect(frameColor.copy(alpha = 0.10f), topLeft = r.topLeft, size = r.size)
+                drawRect(frameColor, topLeft = r.topLeft, size = r.size,
+                    style = Stroke(width = 12.dp.toPx()))
+                drawRect(Color.White, topLeft = r.topLeft, size = r.size,
+                    style = Stroke(width = 3.dp.toPx()))
+            }
+            if (dragPoints.size > 1) {
+                for (i in 0 until dragPoints.size - 1) {
+                    drawLine(frameColor, dragPoints[i], dragPoints[i + 1],
+                        strokeWidth = 10.dp.toPx(), cap = StrokeCap.Round)
+                }
+            }
+        }
+
+        if (searching || busy) {
+            CircularProgressIndicator(
+                modifier = Modifier.align(Alignment.Center).size(44.dp)
+            )
+        }
+
+        Box(
+            modifier = Modifier
+                .align(Alignment.BottomEnd)
+                .padding(8.dp)
+                .background(
+                    MaterialTheme.colorScheme.surface.copy(alpha = 0.85f),
+                    MaterialTheme.shapes.small
+                )
+                .clickable { onZoom(1f, Offset.Zero) }
+                .padding(horizontal = 10.dp, vertical = 6.dp)
+        ) {
+            Text(
+                if (zoom <= 1.01f) "1x" else "%.1fx".format(zoom),
+                style = MaterialTheme.typography.labelMedium
+            )
+        }
+
+        // жесты: в отдельном слое поверх снимка, чтобы не мешать кнопкам
+        Box(
+            modifier = Modifier
+                .matchParentSize()
+                .pointerInput(bitmap, boxSize) {
+                    val fit0 = fitScale(bitmap, boxSize)
+                    val d = Offset(
+                        (boxSize.width - bitmap.width * fit0) / 2f,
+                        (boxSize.height - bitmap.height * fit0) / 2f
+                    )
+                    fun toFrac(p: Offset): Offset {
+                        val bw = bitmap.width * fit0 * zoom
+                        val bh = bitmap.height * fit0 * zoom
+                        return Offset(
+                            ((p.x - d.x - offset.x) / bw).coerceIn(0f, 1f),
+                            ((p.y - d.y - offset.y) / bh).coerceIn(0f, 1f)
+                        )
+                    }
+                    awaitEachGesture {
+                        val down = awaitFirstDown(requireUnconsumed = false)
+                        var drawing = false
+                        var zooming = false
+                        onDrag(listOf(down.position))
+                        do {
+                            val event = awaitPointerEvent()
+                            val pressed = event.changes.filter { it.pressed }
+                            if (pressed.size >= 2) {
+                                zooming = true
+                                drawing = false
+                                onDrag(emptyList())
+                                val z = event.calculateZoom()
+                                if (z != 1f) {
+                                    val oldScale = zoom
+                                    val newScale = (zoom * z).coerceIn(1f, 8f)
+                                    val c = event.calculateCentroid(useCurrent = true) - d
+                                    onZoom(
+                                        newScale,
+                                        c - (c - offset) * (newScale / oldScale)
+                                    )
+                                }
+                                onZoom(zoom, clampOffset(
+                                    offset + event.calculatePan(), boxSize, bitmap, zoom))
+                                event.changes.forEach { it.consume() }
+                            } else if (pressed.size == 1) {
+                                val ch = pressed[0]
+                                if (zooming || zoom > 1.01f) {
+                                    onZoom(
+                                        zoom,
+                                        clampOffset(offset + ch.positionChange(),
+                                            boxSize, bitmap, zoom)
+                                    )
+                                    ch.consume()
+                                } else {
+                                    drawing = true
+                                    onDrag(dragPoints + ch.position)
+                                    ch.consume()
+                                }
+                            }
+                        } while (event.changes.any { it.pressed })
+                        if (drawing && dragPoints.size > 2) {
+                            var l = Float.MAX_VALUE; var t = Float.MAX_VALUE
+                            var r = -Float.MAX_VALUE; var btm = -Float.MAX_VALUE
+                            dragPoints.forEach { p ->
+                                val f = toFrac(p)
+                                l = min(l, f.x); t = min(t, f.y)
+                                r = max(r, f.x); btm = max(btm, f.y)
+                            }
+                            if (r - l > 0.03f && btm - t > 0.03f) {
+                                onManualCrop(GeomRect(l, t, r, btm))
+                            }
+                        }
+                    }
+                }
+        )
     }
 }
 
@@ -280,14 +354,4 @@ private fun fitScale(bitmap: Bitmap, boxSize: IntSize): Float {
     val sw = boxSize.width.toFloat() / bitmap.width
     val sh = boxSize.height.toFloat() / bitmap.height
     return min(sw, sh)
-}
-
-private fun boundsOf(points: List<Offset>): GeomRect {
-    var l = Float.MAX_VALUE; var t = Float.MAX_VALUE
-    var r = -Float.MAX_VALUE; var b = -Float.MAX_VALUE
-    points.forEach {
-        l = min(l, it.x); t = min(t, it.y)
-        r = max(r, it.x); b = max(b, it.y)
-    }
-    return GeomRect(l, t, r, b)
 }
