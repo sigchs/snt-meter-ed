@@ -703,14 +703,27 @@ object OcrEngine {
         val weight: Int get() = min(digits, 6)
     }
 
+    // ---- служебные числа этикеток: в зону показаний не годятся ----
+
+    private val LABEL_YEAR = Regex("^(19|20)\\d{2}$")
+
+    /** Число похоже на серийник/ГОСТ/год («31819», «2012», «230V») — не показание. */
+    private fun isLabelNumber(d: String): Boolean {
+        if (d in NOISE_TOKENS) return true
+        if (d.length >= 4 && NOISE_TOKENS.any { it.length >= 4 && d.contains(it) }) return true
+        return LABEL_YEAR.matches(d)
+    }
+
     /**
      * Автопоиск зоны показаний: строки с цифрами группируются в кластеры по вертикали,
-     * выбирается самый "цифровой" кластер. Если он занял почти весь кадр —
-     * берётся одна самая цифровая строка (защита от выбора всего фото).
-     * Третий резерв — бинаризованный кадр: бледный LCD Энергомеры даёт автозону
-     * только после перевода в чёрно-белое. Если ни один из трёх проходов не нашёл
-     * цифр (ML Kit LCD не видит вовсе) — возвращается верхних две трети кадра:
-     * там обычно дисплей, и семисегментный декодер всё равно разберёт цифры.
+     * выбирается самый "цифровой" кластер. Строки-этикетки («ГОСТ 31819.21-2012»,
+     * «РОССИЯ», «230V 50Hz») из поиска исключены: раньше именно они выигрывали у
+     * бледных LCD-строк двухтарифных счётчиков, и кроп получался от таблички.
+     * Если ML Kit не нашёл ни одной цифровой строки (LCD ему не виден), в дело идёт
+     * геометрия: семисегментный декодер ищет блок ячеек одинаковой высоты, каждая
+     * из которых разбирается в настоящую цифру 0-9 — надписи и штрихкоды такую
+     * проверку не проходят. Резервы: инверсия (белые цифры на тёмном), бинаризация
+     * (бледный LCD Энергомеры). Если ничего не нашлось — верхние две трети кадра.
      */
     suspend fun detectZone(src: Bitmap): android.graphics.Rect? = withContext(Dispatchers.IO) {
         val base = if (max(src.width, src.height) > 1600) {
@@ -722,6 +735,8 @@ object OcrEngine {
         detectZoneOn(base)
             ?: detectZoneOn(invertedForZone(base))
             ?: detectZoneOn(toBinary(base))
+            ?: sevenSegmentZone(base)
+            ?: sevenSegmentZone(toBinary(base))
             ?: android.graphics.Rect(0, 0, base.width, (base.height * 0.66f).roundToInt())
     }
 
@@ -732,12 +747,15 @@ object OcrEngine {
             val lines = mutableListOf<DigitLine>()
             res.textBlocks.forEach { block ->
                 block.lines.forEach { line ->
-                    val d = digitsOf(line.text)
+                    val t = line.text
                     val bb = line.boundingBox ?: return@forEach
+                    val d = digitsOf(t)
                     // шум: слишком мелкий текст не участвует в поиске зоны
-                    if (d.length >= 3 && bb.height() >= src.height * 0.015) {
-                        lines.add(DigitLine(bb, d.length))
-                    }
+                    if (d.length < 3 || bb.height() < src.height * 0.015) return@forEach
+                    // этикетка: много букв или служебное число (ГОСТ, серийник, год)
+                    if (t.count { it.isLetter() } >= 3) return@forEach
+                    if (isLabelNumber(d)) return@forEach
+                    lines.add(DigitLine(bb, d.length))
                 }
             }
             if (lines.isEmpty()) return@withContext null
@@ -780,6 +798,136 @@ object OcrEngine {
                 max(0, t - dh),
                 min(src.width, r + dw),
                 min(src.height, b + dh)
+            )
+        } catch (e: Exception) {
+            null
+        }
+    }
+
+    /**
+     * Геометрический резерв автозоны для LCD-дисплеев, где ML Kit не видит ничего.
+     * Тот же путь, что у семисегментного декодера: порог Отсу -> чернила -> кластеры
+     * колонок -> ячейки. Зоной становится только блок из 3-9 ячеек одинаковой высоты,
+     * каждая из которых разбирается в настоящую цифру по маске сегментов. Печатный
+     * текст этикеток («ГОСТ 31819.21-2012», штрихкод) такой проверки не проходит:
+     * буквы дают неизвестные маски и блок отбрасывается целиком.
+     */
+    private fun sevenSegmentZone(src: Bitmap): android.graphics.Rect? {
+        return try {
+            val w = src.width
+            val h = src.height
+            if (w < 40 || h < 30) return null
+            val gray = toGrayscale(src, invert = false)
+            val thr = otsuThreshold(histogramOf(gray))
+            val px = IntArray(w * h)
+            gray.getPixels(px, 0, w, 0, 0, w, h)
+            val ink = BooleanArray(w * h)
+            var inkCount = 0
+            for (i in px.indices) {
+                ink[i] = Color.red(px[i]) <= thr
+                if (ink[i]) inkCount++
+            }
+            // чернила — класс-меньшинство; светлые цифры на тёмном фоне инвертируются
+            if (inkCount * 2 > w * h) {
+                for (i in ink.indices) ink[i] = !ink[i]
+                inkCount = w * h - inkCount
+            }
+            if (inkCount < 60) return null
+            val colInk = IntArray(w)
+            for (x in 0 until w) {
+                for (y in 0 until h) {
+                    if (ink[y * w + x]) colInk[x]++
+                }
+            }
+            val colThr = max(1, h / 60)
+            val runs = mutableListOf<SegRun>()
+            var start = -1
+            var gap = 0
+            for (x in 0 until w) {
+                if (colInk[x] >= colThr) {
+                    if (start < 0) start = x
+                    gap = 0
+                } else if (start >= 0) {
+                    gap++
+                    if (gap > 2) {
+                        runs.add(SegRun(start, x - gap))
+                        start = -1
+                        gap = 0
+                    }
+                }
+            }
+            if (start >= 0) runs.add(SegRun(start, w - 1))
+            if (runs.isEmpty()) return null
+            val cells = mutableListOf<SegCell>()
+            for (r in runs) {
+                var y0 = h
+                var y1 = -1
+                for (x in r.x0..r.x1) {
+                    for (y in 0 until h) {
+                        if (ink[y * w + x]) {
+                            if (y < y0) y0 = y
+                            if (y > y1) y1 = y
+                        }
+                    }
+                }
+                if (y1 > y0) cells.add(SegCell(r.x0, r.x1, y0, y1))
+            }
+            if (cells.isEmpty()) return null
+            val maxH = cells.maxOf { it.y1 - it.y0 }
+            // блок не может занимать почти весь кадр — это не цифры
+            if (maxH > h * 0.8) return null
+            val digitCells = cells.filter { it.y1 - it.y0 >= maxH * 0.55 }
+            if (digitCells.size < 3 || digitCells.size > 9) return null
+            val widths = digitCells.map { it.x1 - it.x0 }.sorted()
+            val medW = widths[widths.size / 2].coerceAtLeast(3)
+            fun frac(c: SegCell, xa: Double, xb: Double, ya: Double, yb: Double): Double {
+                val l = Math.round(c.x0 + (c.x1 - c.x0) * xa).toInt()
+                val r2 = Math.round(c.x0 + (c.x1 - c.x0) * xb).toInt()
+                val t = Math.round(c.y0 + (c.y1 - c.y0) * ya).toInt()
+                val b = Math.round(c.y0 + (c.y1 - c.y0) * yb).toInt()
+                var cnt = 0
+                var tot = 0
+                for (y in t..b) {
+                    if (y < 0 || y >= h) continue
+                    for (x in l..r2) {
+                        if (x < 0 || x >= w) continue
+                        tot++
+                        if (ink[y * w + x]) cnt++
+                    }
+                }
+                return if (tot == 0) 0.0 else cnt.toDouble() / tot
+            }
+            fun isOn(c: SegCell, xa: Double, xb: Double, ya: Double, yb: Double): Boolean =
+                frac(c, xa, xb, ya, yb) >= 0.28
+            fun maskOf(c: SegCell): String? {
+                if ((c.x1 - c.x0) < medW * 0.45) return "0110000" // узкий штрих — «1»
+                val m = buildString {
+                    append(if (isOn(c, 0.28, 0.72, 0.02, 0.26)) '1' else '0') // a
+                    append(if (isOn(c, 0.66, 0.98, 0.10, 0.48)) '1' else '0') // b
+                    append(if (isOn(c, 0.66, 0.98, 0.52, 0.90)) '1' else '0') // c
+                    append(if (isOn(c, 0.28, 0.72, 0.74, 0.98)) '1' else '0') // d
+                    append(if (isOn(c, 0.02, 0.34, 0.52, 0.90)) '1' else '0') // e
+                    append(if (isOn(c, 0.02, 0.34, 0.10, 0.48)) '1' else '0') // f
+                    append(if (isOn(c, 0.28, 0.72, 0.40, 0.60)) '1' else '0') // g
+                }
+                return if (SEG_MASKS.containsKey(m)) m else null
+            }
+            // оставляем только ячейки-настоящие цифры: буквы этикетки отсеются
+            val valid = digitCells.mapNotNull { c ->
+                maskOf(c)?.let { c }
+            }
+            if (valid.size < 3) return null
+            val l = valid.minOf { it.x0 }
+            val r = valid.maxOf { it.x1 }
+            val t = valid.minOf { it.y0 }
+            val b = valid.maxOf { it.y1 }
+            val dw = ((r - l) * 0.15).roundToInt()
+            val dh = ((b - t) * 0.60).roundToInt().coerceAtLeast(h / 17)
+            android.graphics.Rect(
+                max(0, l - dw),
+                max(0, t - dh),
+                min(w, r + dw),
+                min(h, b + dh)
             )
         } catch (e: Exception) {
             null

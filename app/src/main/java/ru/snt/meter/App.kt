@@ -20,7 +20,12 @@ import androidx.compose.ui.platform.LocalContext
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withContext
 import ru.snt.meter.ui.*
+
+/** Число из строки без нецифровых символов — как в Excel-экспорте. */
+private fun digitsLong(s: String?): Long? = s?.filter { it.isDigit() }?.toLongOrNull()
 
 sealed class Screen {
     data class Home(val tab: Int) : Screen()
@@ -74,48 +79,42 @@ private fun AppBody() {
 
     val current = backStack.last()
 
+    // сверка "Сумма = Т1 + Т2" для двухтарифного счётчика: (вычислено, введено)
+    var sumDiff by remember { mutableStateOf<Pair<Long, Long>?>(null) }
+
     // автоочистка записей старше трёх месяцев при запуске
     LaunchedEffect(Unit) { Repo.cleanup(context) }
 
-    /**
-     * Строит кроп снимка по автозоне показаний. Suspend: detectZone требует корутины.
-     * Любая ошибка -> null без падения.
-     */
-    suspend fun autoCropOf(file: java.io.File): android.graphics.Bitmap? {
-        return kotlinx.coroutines.withContext(Dispatchers.IO) {
-            runCatching {
-                val bmp = ImageUtils.decodeDownscaled(file) ?: return@runCatching null
-                val rect = OcrEngine.detectZone(bmp) ?: return@runCatching null
-                ImageUtils.cropBitmap(bmp, rect)
-            }.getOrNull()
+    /** Кроп по автозоне для снимка без экрана обрезки (ручной режим, страховка при сохранении). */
+    fun autoCropOf(file: java.io.File): android.graphics.Bitmap? = runCatching {
+        ImageUtils.decodeDownscaled(file)?.let { bmp ->
+            OcrEngine.detectZone(bmp)?.let { z -> ImageUtils.cropBitmap(bmp, z) } ?: bmp
         }
-    }
+    }.getOrNull()
 
     fun saveReading(ctx: Context) {
         val steps = Session.results
         val t1 = steps.getOrNull(0)?.value
         val t2 = if (Session.tariff == 2) steps.getOrNull(1)?.value else null
         val sum = if (Session.tariff == 2) steps.getOrNull(2)?.value else t1
+        // страховка: фото шага есть, а кроп ещё не построен — досоздаём перед сохранением
+        steps.forEachIndexed { i, s ->
+            if (s.crop == null && s.photoFile != null) {
+                val crop = runBlocking {
+                    withContext(Dispatchers.IO) { autoCropOf(s.photoFile!!) }
+                }
+                if (crop != null) Session.results[i] = Session.results[i].copy(crop = crop)
+            }
+        }
         // имена фото в альбоме: "уч 5, Т1.jpg" / "уч 5, Т2.jpg" / "уч 5, Сумма.jpg"
         val photos = mutableListOf<java.io.File>()
         val crops = mutableListOf<android.graphics.Bitmap?>()
         steps.forEachIndexed { i, s ->
             s.photoFile?.let { f ->
-                var crop = s.crop
-                // страховка: кроп не успел построиться в фоне — досоздаём здесь
-                if (crop == null) {
-                    crop = kotlinx.coroutines.runBlocking { autoCropOf(f) }
-                    val cur = Session.results.getOrNull(i)
-                    if (cur != null && cur.photoFile == f) {
-                        Session.results[i] = cur.copy(crop = crop)
-                    }
-                }
                 val lbl = if (Session.tariff == 2) s.label else "Сумма"
-                runCatching {
-                    PhotoSaver.saveToAlbum(ctx, f, baseName = "уч " + Session.plot + ", " + lbl)
-                }
+                runCatching { PhotoSaver.saveToAlbum(ctx, f, baseName = "уч " + Session.plot + ", " + lbl) }
                 photos.add(f)
-                crops.add(crop)
+                crops.add(s.crop)
             }
         }
         val rec = Repo.add(ctx, Session.plot, Session.tariff, t1, t2, sum, photos, crops)
@@ -128,12 +127,11 @@ private fun AppBody() {
             val i = step.coerceIn(0, Session.results.size - 1)
             val s = Session.results[i]
             Session.results[i] = s.copy(photoFile = file, fromGallery = fromGallery)
-            // кроп в ручном режиме строим в фоне по автозоне — экран обрезки не открываем
+            // в ручном режиме экран кропа не открывается: кроп строим по автозоне в фоне
             scope.launch {
-                val crop = autoCropOf(file)
+                val crop = withContext(Dispatchers.IO) { autoCropOf(file) }
                 if (crop != null) {
                     val cur = Session.results.getOrNull(i)
-                    // применяем только если это ещё тот же шаг и то же фото
                     if (cur != null && cur.photoFile == file && cur.crop == null) {
                         Session.results[i] = cur.copy(crop = crop)
                     }
@@ -161,6 +159,16 @@ private fun AppBody() {
         Session.pendingCandidates = emptyList()
         Session.pendingBest = null
         if (i == Session.results.size - 1) {
+            // сверка "Сумма = Т1 + Т2" для двухтарифного счётчика
+            if (Session.tariff == 2) {
+                val calc = digitsLong(Session.results.getOrNull(0)?.value)
+                    ?.let { a -> digitsLong(Session.results.getOrNull(1)?.value)?.let { a + it } }
+                val got = digitsLong(value)
+                if (calc != null && got != null && calc != got) {
+                    sumDiff = calc to got
+                    return
+                }
+            }
             saveReading(context)
             goHome()
             push(Screen.Saved)
@@ -190,6 +198,35 @@ private fun AppBody() {
                     (context as? android.app.Activity)?.finish() }) { Text("Выйти") }
             },
             dismissButton = { androidx.compose.material3.TextButton(onClick = { exitAsk = false }) { Text("Остаться") } }
+        )
+    }
+
+    sumDiff?.let { d ->
+        val lastIdx = Session.results.size - 1
+        androidx.compose.material3.AlertDialog(
+            onDismissRequest = { sumDiff = null },
+            title = { Text("Проверка суммы") },
+            text = { Text("Т1 + Т2 = " + d.first + ", а в поле «Сумма» указано " + d.second +
+                    ". Что сохранить? (расхождение на единицу бывает из-за дробной части на дисплее)") },
+            confirmButton = {
+                TextButton(onClick = {
+                    sumDiff = null
+                    Session.results[lastIdx] = Session.results[lastIdx].copy(value = d.first.toString())
+                    saveReading(context); goHome(); push(Screen.Saved)
+                }) { Text("Подставить " + d.first) }
+            },
+            dismissButton = {
+                Column {
+                    TextButton(onClick = {
+                        sumDiff = null
+                        saveReading(context); goHome(); push(Screen.Saved)
+                    }) { Text("Оставить как есть") }
+                    TextButton(onClick = {
+                        sumDiff = null
+                        goHome(); push(Screen.Capture(lastIdx))
+                    }) { Text("Переввести") }
+                }
+            }
         )
     }
 
