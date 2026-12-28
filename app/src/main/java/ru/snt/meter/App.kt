@@ -152,7 +152,8 @@ private fun AppBody() {
             expected = Session.pendingExpected,
             sibling = Session.pendingSibling,
             blurScore = Session.pendingBlurScore,
-            brightness = Session.pendingBrightness
+            brightness = Session.pendingBrightness,
+            segDebug = Session.pendingSegDebug
         )
         Learner.record(context, Session.plot, s.label, value, origin)
         Session.results[i] = s.copy(
@@ -170,6 +171,7 @@ private fun AppBody() {
         Session.pendingDisplayType = null
         Session.pendingBlurScore = null
         Session.pendingBrightness = null
+        Session.pendingSegDebug = null
         if (i == Session.results.size - 1) {
             if (Session.tariff == 2) {
                 val calc = digitsLong(Session.results.getOrNull(0)?.value)
@@ -370,6 +372,7 @@ private fun AppBody() {
                             Session.pendingDisplayType = withContext(Dispatchers.IO) {
                                 OcrEngine.displayTypeOf(cropped)
                             }
+                            Session.pendingSegDebug = OcrEngine.lastSegDebug
                             Session.pendingBlurScore = withContext(Dispatchers.IO) {
                                 OcrEngine.blurScoreOf(cropped)
                             }
