@@ -20,6 +20,7 @@ object Session {
     var pendingDisplayType: String? = null
     var pendingBlurScore: Float? = null
     var pendingBrightness: Float? = null
+    var pendingSegDebug: String? = null
 
     data class Step(
         val label: String,
@@ -47,6 +48,7 @@ object Session {
         pendingDisplayType = null
         pendingBlurScore = null
         pendingBrightness = null
+        pendingSegDebug = null
         results.clear()
         manual = false
     }
