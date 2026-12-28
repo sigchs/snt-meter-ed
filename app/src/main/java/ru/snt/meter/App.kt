@@ -3,8 +3,12 @@ package ru.snt.meter
 import android.content.Context
 import android.widget.Toast
 import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.Column
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.unit.dp
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.TextButton
 import androidx.compose.material.icons.Icons
@@ -285,20 +289,32 @@ private fun AppBody() {
                     }
                 }
             ) { pad ->
-                if (scr.tab == 0) {
-                    MainScreen(
-                        onStart = { plot, manual ->
-                            Session.plot = plot
-                            Session.tariff = Repo.tariffOf(context, plot) ?: 1
-                            Session.manual = manual
-                            Session.initSteps()
-                            if (manual) push(Screen.ManualEntry) else push(Screen.Capture(0))
-                        },
-                        onOpenJournal = { setTab(1) },
-                        modifier = Modifier.padding(pad)
+                Box(
+                    Modifier
+                        .fillMaxSize()
+                        .padding(pad)
+                ) {
+                    if (scr.tab == 0) {
+                        MainScreen(
+                            onStart = { plot, manual ->
+                                Session.plot = plot
+                                Session.tariff = Repo.tariffOf(context, plot) ?: 1
+                                Session.manual = manual
+                                Session.initSteps()
+                                if (manual) push(Screen.ManualEntry) else push(Screen.Capture(0))
+                            },
+                            onOpenJournal = { setTab(1) },
+                            modifier = Modifier.fillMaxSize()
+                        )
+                    } else {
+                        JournalScreen(modifier = Modifier.fillMaxSize())
+                    }
+                    // экспорт журнала распознавания: на обеих вкладках, над панелью навигации
+                    OcrExportButton(
+                        modifier = Modifier
+                            .align(Alignment.BottomEnd)
+                            .padding(end = 16.dp, bottom = 16.dp)
                     )
-                } else {
-                    JournalScreen(modifier = Modifier.padding(pad))
                 }
             }
         }
