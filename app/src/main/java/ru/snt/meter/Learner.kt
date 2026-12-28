@@ -47,12 +47,20 @@ object Learner {
         prefs(c).edit().putString("freq", o.toString()).apply()
     }
 
-    /** Подтверждённое значение: выбор варианта на экране OCR или ручной ввод. */
-    fun record(c: Context, plot: Int, label: String, value: String) {
+    /**
+     * Подтверждённое значение: выбор варианта на экране OCR или ручной ввод.
+     * origin: "TYPED" — пользователь напечатал значение руками,
+     * "SELECTED" — выбрал карточку кандидата. Ручной ввод надёжнее:
+     * вес 2 против 1. Порог last_ сдвигается только ручным вводом —
+     * клик по карточке кандидата не должен двигать порог.
+     */
+    fun record(c: Context, plot: Int, label: String, value: String, origin: String = "TYPED") {
         if (value.isEmpty()) return
         val k = key(plot, label)
         val inner = freqOf(c, k).toMutableMap()
-        inner[value] = (inner[value] ?: 0) + 1
+        // ручной ввод надёжнее OCR-выбора: вес 2 против 1
+        val w = if (origin == "TYPED") 2 else 1
+        inner[value] = (inner[value] ?: 0) + w
         // предел: держим не более 8 запомненных значений на поле,
         // вытесняется самое редкое
         if (inner.size > 8) {
@@ -60,7 +68,8 @@ object Learner {
             if (rarest != null && rarest != value) inner.remove(rarest)
         }
         saveFreq(c, k, inner)
-        bumpLast(c, k, value)
+        // last_ сдвигается только ручным вводом
+        if (origin == "TYPED") bumpLast(c, k, value)
     }
 
     /**
