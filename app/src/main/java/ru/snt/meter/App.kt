@@ -349,7 +349,6 @@ private fun AppBody() {
                     autoZone = null,
                     onConfirm = { cropped ->
                         scope.launch {
-                            // ПАТЧ AW: expected/sibling вычисляются до recognize и передаются в него
                             val label = Session.labels.getOrNull(scr.step)
                             val exp = if (Session.tariff == 2 && label == "Сумма") {
                                 val a = Session.results.getOrNull(0)?.value?.filter { it.isDigit() }?.toLongOrNull()
