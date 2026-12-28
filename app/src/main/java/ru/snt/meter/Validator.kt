@@ -2,13 +2,6 @@ package ru.snt.meter
 
 import android.content.Context
 
-/**
- * Валидация и выбор кандидата:
- * 1) история участка (монотонность по прошлому месяцу);
- * 2) тариф: Т1/Т2 одной разрядности;
- * 3) сумма = Т1+Т2 (проверка ±10, не кандидат);
- * 4) confidence: если мало — не автоподставлять.
- */
 object Validator {
 
     fun isMonotonic(c: Context, plot: Int, label: String, value: String): Boolean {
