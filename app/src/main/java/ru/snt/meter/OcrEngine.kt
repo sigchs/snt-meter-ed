@@ -640,7 +640,11 @@ object OcrEngine {
         )
     }
 
-    suspend fun recognize(src: Bitmap): OcrOutput = withContext(Dispatchers.IO) {
+    suspend fun recognize(
+        src: Bitmap,
+        expected: String? = null,
+        sibling: String? = null
+    ): OcrOutput = withContext(Dispatchers.IO) {
         val acc = LinkedHashMap<String, Double>()
         val seen = HashMap<String, Int>()
 
@@ -732,6 +736,15 @@ object OcrEngine {
             }
         }
 
+        // ПАТЧ AV: expected (Сумма = Т1+Т2) добавляется как кандидат, если его нет
+        expected?.takeIf { isValidReading(it) }?.let { e ->
+            if (!acc.containsKey(e)) acc[e] = 220.0
+        }
+        sibling?.takeIf { isValidReading(it) }?.let { s ->
+            // sibling (Т1 для Т2) сам по себе не показание Т2, но если он
+            // встречается в acc с низким весом — не мешает; отдельно не добавляем
+        }
+
         val entries = acc.entries
             .map { (k, v) -> k to v + 4.0 * ((seen[k] ?: 1) - 1).coerceAtMost(3) }
             .sortedByDescending { it.second }
@@ -749,7 +762,7 @@ object OcrEngine {
         OcrOutput(candidates.firstOrNull(), candidates.toList(), scoreList)
     }
 
-    private class DigitLine(val rect: android.graphics.Rect, val digits: Int) {
+    private class DigitLine(val rect: android.graphics.Rect, val digits: Int, val text: String) {
         val weight: Int get() = min(digits, 6)
     }
 
@@ -768,6 +781,15 @@ object OcrEngine {
                 src, (src.width * k).roundToInt(), (src.height * k).roundToInt(), true
             )
         } else src
+
+        // ПАТЧ AX: если сработал redTrim (барабан) — зона по строке цифр до красной границы,
+        // без шапки и шильдика.
+        redTrim(base)?.let { trimmed ->
+            val bandTop = (trimmed.height * 0.20f).roundToInt()
+            val bandBottom = (trimmed.height * 0.80f).roundToInt()
+            return@withContext android.graphics.Rect(0, bandTop, trimmed.width, bandBottom)
+        }
+
         val cands = mutableListOf<Pair<android.graphics.Rect, Int>>()
         suspend fun addMl(bmp: Bitmap) {
             detectZoneOn(bmp)?.let { cands.add(it) }
@@ -850,7 +872,7 @@ object OcrEngine {
                     if (LABEL_LINE.containsMatchIn(t)) return@forEach
                     if (Regex("\\d{7,}").containsMatchIn(t)) return@forEach
                     if (isLabelNumber(d)) return@forEach
-                    lines.add(DigitLine(bb, d.length))
+                    lines.add(DigitLine(bb, d.length, t))
                 }
             }
             if (lines.isEmpty()) return@withContext null
@@ -867,11 +889,13 @@ object OcrEngine {
                     clusters.add(mutableListOf(ln))
                 }
             }
+            // ПАТЧ AU: строки с буквами штрафуются — верхняя «ЭНЕРГОМЕРА»/«Меркурий» не попадает в кластер
             val bestCluster = clusters
                 .maxByOrNull { cl ->
                     val digitSum = cl.sumOf { it.weight }
+                    val letterPenalty = cl.count { it.text.any { c -> c.isLetter() } } * 3
                     val avgY = cl.map { (it.rect.top + it.rect.bottom) / 2.0 }.average() / src.height
-                    digitSum * (1.3 - avgY)
+                    (digitSum - letterPenalty) * (1.3 - avgY)
                 } ?: return@withContext null
             var l = bestCluster.minOf { it.rect.left }
             var t = bestCluster.minOf { it.rect.top }
