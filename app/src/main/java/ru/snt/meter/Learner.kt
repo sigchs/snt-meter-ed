@@ -5,10 +5,8 @@ import org.json.JSONObject
 
 /**
  * Память обучения распознавания.
- * Хранит подтверждённые значения по паре «участок + поле» и последнее
- * подтверждённое показание. На экране подтверждения ранее подтверждённые
- * значения поднимаются в списке вариантов, значения меньше последнего
- * показания уходят в конец — счётчик не отматывается назад.
+ * ПАТЧ G: фантомы не пишутся в частоты и не поднимаются в ранжировании;
+ * ожидание (Сумма = Т1+Т2) с допуском ±10 применяется последним шагом.
  */
 object Learner {
 
@@ -47,36 +45,22 @@ object Learner {
         prefs(c).edit().putString("freq", o.toString()).apply()
     }
 
-    /**
-     * Подтверждённое значение: выбор варианта на экране OCR или ручной ввод.
-     * origin: "TYPED" — пользователь напечатал значение руками,
-     * "SELECTED" — выбрал карточку кандидата. Ручной ввод надёжнее:
-     * вес 2 против 1. Порог last_ сдвигается только ручным вводом —
-     * клик по карточке кандидата не должен двигать порог.
-     */
     fun record(c: Context, plot: Int, label: String, value: String, origin: String = "TYPED") {
         if (value.isEmpty()) return
+        // ПАТЧ G: фантомы не запоминаем
+        if (OcrEngine.isPhantomValue(value)) return
         val k = key(plot, label)
         val inner = freqOf(c, k).toMutableMap()
-        // ручной ввод надёжнее OCR-выбора: вес 2 против 1
         val w = if (origin == "TYPED") 2 else 1
         inner[value] = (inner[value] ?: 0) + w
-        // предел: держим не более 8 запомненных значений на поле,
-        // вытесняется самое редкое
         if (inner.size > 8) {
             val rarest = inner.entries.minByOrNull { it.value }?.key
             if (rarest != null && rarest != value) inner.remove(rarest)
         }
         saveFreq(c, k, inner)
-        // last_ сдвигается только ручным вводом
         if (origin == "TYPED") bumpLast(c, k, value)
     }
 
-    /**
-     * Правка в журнале: закрепляем правильное значение. Если исправление
-     * снизило уровень (раньше сохранили завышенное), последний уровень
-     * корректируется, чтобы не блокировать будущие показания.
-     */
     fun correct(c: Context, plot: Int, label: String, old: String?, new: String) {
         if (new.isEmpty()) return
         record(c, plot, label, new)
@@ -98,10 +82,8 @@ object Learner {
 
     /**
      * Переранжирование поверх контекстного (OcrEngine.rankedFor):
-     * 1) подтверждённые значения поднимаются по числу подтверждений;
-     * 2) значения меньше последнего показания — в конец списка.
-     * expected и sibling оставлены в сигнатуре для совместимости вызова
-     * из экрана подтверждения.
+     * ПАТЧ G: фантомы отфильтровываются; значения меньше последнего показания — в конец;
+     * ожидание (Сумма = Т1+Т2) с допуском ±10 поднимается последним шагом.
      */
     fun rankFor(
         c: Context,
@@ -114,12 +96,26 @@ object Learner {
         if (candidates.isEmpty()) return candidates
         val freq = freqOf(c, key(plot, label))
         val last = prefs(c).getString("last_" + key(plot, label), null)?.toLongOrNull()
-        val scored = candidates.sortedByDescending { (freq[it] ?: 0).coerceAtMost(4) }
-        if (last != null) {
+
+        // ПАТЧ G: фантомы уходят вниз (если есть не-фантомы)
+        val nonPhantom = candidates.filter { !OcrEngine.isPhantomValue(it) }
+        val pool = nonPhantom.ifEmpty { candidates }
+
+        val scored = pool.sortedByDescending { (freq[it] ?: 0).coerceAtMost(4) }
+        val withMonotonic = if (last != null) {
             val ok = scored.filter { (it.toLongOrNull() ?: Long.MIN_VALUE) >= last }
             val bad = scored.filterNot { ok.contains(it) }
-            if (ok.isNotEmpty()) return ok + bad
+            if (ok.isNotEmpty()) ok + bad else scored
+        } else scored
+
+        // ПАТЧ G: ожидание с допуском ±10 — в начало
+        val exp = expected?.toLongOrNull()
+        if (exp != null && withMonotonic.isNotEmpty()) {
+            val near = withMonotonic.firstOrNull { v ->
+                v.toLongOrNull()?.let { kotlin.math.abs(it - exp) <= 10 } == true
+            }
+            if (near != null) return listOf(near) + withMonotonic.filterNot { it == near }
         }
-        return scored
+        return withMonotonic
     }
 }
