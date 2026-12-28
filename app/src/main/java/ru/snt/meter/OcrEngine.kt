@@ -750,6 +750,8 @@ object OcrEngine {
                     val t = line.text
                     val bb = line.boundingBox ?: return@forEach
                     val d = digitsOf(t)
+                    // серийники и штрихкоды: одна слипшаяся группа из 7+ цифр — не показания
+                    if (Regex("\d{7,}").containsMatchIn(t)) return@forEach
                     // шум: слишком мелкий текст не участвует в поиске зоны
                     if (d.length < 3 || bb.height() < src.height * 0.015) return@forEach
                     // этикетка: много букв или служебное число (ГОСТ, серийник, год)
