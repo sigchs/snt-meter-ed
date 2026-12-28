@@ -21,7 +21,6 @@ object OcrEngine {
         val scores: List<Double>
     )
 
-    /** Диагностика последнего вызова sevenSegmentReads — для лога/экрана. */
     @Volatile
     var lastSegDebug: String? = null
 
@@ -266,13 +265,14 @@ object OcrEngine {
         )
     }
 
+    /** ПАТЧ 1: клип 2%..98% — убирает пересвет/тени, поднимает контраст бледного ЖК. */
     private fun toGrayscale(src: Bitmap, invert: Boolean): Bitmap {
         val out = Bitmap.createBitmap(src.width, src.height, Bitmap.Config.ARGB_8888)
         val pixels = IntArray(src.width * src.height)
         src.getPixels(pixels, 0, src.width, 0, 0, src.width, src.height)
         val hist = IntArray(256)
         for (p in pixels) hist[(Color.red(p) + Color.green(p) + Color.blue(p)) / 3]++
-        val clip = pixels.size / 100
+        val clip = (pixels.size * 2) / 100
         var mn = 0
         var acc = 0
         while (mn < 255 && acc < clip) { acc += hist[mn]; mn++ }
@@ -325,6 +325,7 @@ object OcrEngine {
         return thr
     }
 
+    /** ПАТЧ 2: Otsu вместо p20+12; для бледного ЖК (std<60) — Otsu-15. */
     private fun segmentThreshold(hist: IntArray): Int {
         val total = hist.sum()
         if (total == 0) return 127
@@ -337,16 +338,8 @@ object OcrEngine {
         }
         val mean = sum / total
         val std = kotlin.math.sqrt((sum2 / total - mean * mean).coerceAtLeast(0.0))
-        if (std < 60.0) {
-            var acc = 0
-            var p20 = 0
-            for (i in 0..255) {
-                acc += hist[i]
-                if (acc >= total * 0.20) { p20 = i; break }
-            }
-            return (p20 + 12).coerceIn(25, 190)
-        }
-        return otsuThreshold(hist)
+        val otsu = otsuThreshold(hist)
+        return if (std < 60.0) (otsu - 15).coerceIn(30, 200) else otsu
     }
 
     private fun toBinary(src: Bitmap): Bitmap {
@@ -458,7 +451,8 @@ object OcrEngine {
                     if (ink[y * w + x]) colInk[x]++
                 }
             }
-            val colThr = max(1, h / 60)
+            // ПАТЧ 4: colThr = h/30 (было h/60) — разбивает слипшиеся цифры
+            val colThr = max(1, h / 30)
             val runs = mutableListOf<SegRun>()
             var start = -1
             var gap = 0
@@ -496,7 +490,8 @@ object OcrEngine {
             if (cells.isEmpty()) { dbg.append("fail=cells;"); lastSegDebug = dbg.toString(); return emptyList() }
             val maxH = cells.maxOf { it.y1 - it.y0 }
             dbg.append("maxH=$maxH/h=$h;")
-            if (maxH > h * 0.92) { dbg.append("fail=maxH;"); lastSegDebug = dbg.toString(); return emptyList() }
+            // ПАТЧ 3: maxH до 0.98 (было 0.92)
+            if (maxH > h * 0.98) { dbg.append("fail=maxH;"); lastSegDebug = dbg.toString(); return emptyList() }
             val digitCells = cells.filter { it.y1 - it.y0 >= maxH * 0.55 }
             dbg.append("digitCells=${digitCells.size};")
             if (digitCells.isEmpty()) { dbg.append("fail=digitCells;"); lastSegDebug = dbg.toString(); return emptyList() }
@@ -533,30 +528,35 @@ object OcrEngine {
                     continue
                 }
                 if (ch < maxH * 0.55) continue
-                val mask = if ((c.x1 - c.x0) < medW * 0.45) {
-                    "0110000"
-                } else {
-                    buildString {
-                        append(if (isOn(c, 0.28, 0.72, 0.02, 0.26)) '1' else '0')
-                        append(if (isOn(c, 0.66, 0.98, 0.10, 0.48)) '1' else '0')
-                        append(if (isOn(c, 0.66, 0.98, 0.52, 0.90)) '1' else '0')
-                        append(if (isOn(c, 0.28, 0.72, 0.74, 0.98)) '1' else '0')
-                        append(if (isOn(c, 0.02, 0.34, 0.52, 0.90)) '1' else '0')
-                        append(if (isOn(c, 0.02, 0.34, 0.10, 0.48)) '1' else '0')
-                        append(if (isOn(c, 0.28, 0.72, 0.40, 0.60)) '1' else '0')
-                    }
+                val cw = c.x1 - c.x0
+                // ПАТЧ 5: узкая «1» — по соотношению сторон, без маски
+                if (cw < medW * 0.45 || ch.toFloat() / cw.coerceAtLeast(1) > 2.5f) {
+                    sb.append('1')
+                    digits++
+                    continue
+                }
+                val mask = buildString {
+                    append(if (isOn(c, 0.28, 0.72, 0.02, 0.26)) '1' else '0')
+                    append(if (isOn(c, 0.66, 0.98, 0.10, 0.48)) '1' else '0')
+                    append(if (isOn(c, 0.66, 0.98, 0.52, 0.90)) '1' else '0')
+                    append(if (isOn(c, 0.28, 0.72, 0.74, 0.98)) '1' else '0')
+                    append(if (isOn(c, 0.02, 0.34, 0.52, 0.90)) '1' else '0')
+                    append(if (isOn(c, 0.02, 0.34, 0.10, 0.48)) '1' else '0')
+                    append(if (isOn(c, 0.28, 0.72, 0.40, 0.60)) '1' else '0')
                 }
                 dbg.append("m[$mask];")
                 if (SEG_MASKS.containsKey(mask)) {
                     sb.append(SEG_MASKS[mask]!!)
                 } else {
                     val near = nearestMask(mask)
-                    if (near == null || near.second > 2) {
+                    // ПАТЧ 6: допускаем dist <= 3 для узких ячеек
+                    val maxDist = if (cw < medW * 0.6) 3 else 2
+                    if (near == null || near.second > maxDist) {
                         dbg.append("fail=mask;")
                         lastSegDebug = dbg.toString()
                         return emptyList()
                     }
-                    if (near.second == 2 && fuzzy >= 1) {
+                    if (near.second >= 2 && fuzzy >= 1) {
                         dbg.append("fail=fuzzy;")
                         lastSegDebug = dbg.toString()
                         return emptyList()
@@ -770,8 +770,9 @@ object OcrEngine {
             }
         }
 
+        // ПАТЧ 8: expected — подсказка (score 120), а не кандидат №1.
         expected?.takeIf { isValidReading(it) }?.let { e ->
-            if (!acc.containsKey(e)) acc[e] = 220.0
+            if (!acc.containsKey(e)) acc[e] = 120.0
         }
 
         val entries = acc.entries
@@ -839,6 +840,7 @@ object OcrEngine {
         }
     }
 
+    /** ПАТЧ 7: полоса цифр по дисперсии (цифры — высокий контраст, плата — низкий). */
     private fun findDigitBand(src: Bitmap): android.graphics.Rect? {
         return try {
             val w = src.width
@@ -846,26 +848,29 @@ object OcrEngine {
             if (w < 20 || h < 20) return null
             val px = IntArray(w * h)
             src.getPixels(px, 0, w, 0, 0, w, h)
-            val rowLight = IntArray(h)
+            val rowVar = DoubleArray(h)
             for (y in 0 until h) {
-                var c = 0
+                var s = 0.0
+                var s2 = 0.0
                 for (x in 0 until w) {
                     val p = px[y * w + x]
-                    val v = (Color.red(p) + Color.green(p) + Color.blue(p)) / 3
-                    if (v > 160) c++
+                    val v = (Color.red(p) + Color.green(p) + Color.blue(p)) / 3.0
+                    s += v
+                    s2 += v * v
                 }
-                rowLight[y] = c
+                val m = s / w
+                rowVar[y] = (s2 / w - m * m).coerceAtLeast(0.0)
             }
-            val maxRow = rowLight.maxOrNull() ?: 0
-            if (maxRow < 3) return null
-            val thr = (maxRow * 0.35).roundToInt()
+            val maxV = rowVar.maxOrNull() ?: 0.0
+            if (maxV < 100.0) return null
+            val thr = maxV * 0.4
             var y0 = -1
             var y1 = -1
             for (y in 0 until h) {
-                if (rowLight[y] >= thr) { y0 = y; break }
+                if (rowVar[y] >= thr) { y0 = y; break }
             }
             for (y in h - 1 downTo 0) {
-                if (rowLight[y] >= thr) { y1 = y; break }
+                if (rowVar[y] >= thr) { y1 = y; break }
             }
             if (y0 < 0 || y1 <= y0) return null
             val pad = ((y1 - y0) * 0.15).roundToInt().coerceAtLeast(2)
@@ -1010,7 +1015,7 @@ object OcrEngine {
                     if (ink[y * w + x]) colInk[x]++
                 }
             }
-            val colThr = max(1, h / 60)
+            val colThr = max(1, h / 30)
             val runs = mutableListOf<SegRun>()
             var start = -1
             var gap = 0
@@ -1045,7 +1050,7 @@ object OcrEngine {
             }
             if (cells.isEmpty()) return null
             val maxH = cells.maxOf { it.y1 - it.y0 }
-            if (maxH > h * 0.92) return null
+            if (maxH > h * 0.98) return null
             val digitCells = cells.filter { it.y1 - it.y0 >= maxH * 0.55 }
             if (digitCells.size < 2 || digitCells.size > 10) return null
             val widths = digitCells.map { it.x1 - it.x0 }.sorted()
