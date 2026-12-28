@@ -81,7 +81,6 @@ private fun AppBody() {
     }
 
     val current = backStack.last()
-
     var sumDiff by remember { mutableStateOf<Pair<Long, Long>?>(null) }
 
     LaunchedEffect(Unit) { Repo.cleanup(context) }
@@ -111,7 +110,6 @@ private fun AppBody() {
         steps.forEachIndexed { i, s ->
             s.photoFile?.let { f ->
                 val lbl = if (Session.tariff == 2) s.label else "Сумма"
-                // Имя фото: "уч N" для однотарифного, "уч N_Т1/Т2/Сумма" для двухтарифного
                 val base = if (Session.tariff == 2) "уч " + Session.plot + "_" + lbl
                            else "уч " + Session.plot
                 runCatching { PhotoSaver.saveToAlbum(ctx, f, baseName = base) }
@@ -326,7 +324,7 @@ private fun AppBody() {
         is Screen.Capture -> CaptureScreen(
             step = scr.step,
             onPhoto = { st, file, fromGallery -> photoTaken(st, file, fromGallery) },
-            onStartCamera = { st -> Session.branch = 1; push(Screen.Camera(st)) },
+            onStartCamera = { st -> push(Screen.Camera(st)) },
             onJump = { st ->
                 if (backStack.lastOrNull() is Screen.Capture) {
                     backStack = backStack.dropLast(1) + Screen.Capture(st)
