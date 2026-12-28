@@ -145,7 +145,6 @@ private fun AppBody() {
     fun finishStep(step: Int, value: String, origin: String) {
         val i = step.coerceIn(0, Session.results.size - 1)
         val s = Session.results[i]
-        // ПАТЧ H: передаём новые поля в лог
         OcrLog.append(
             context, Session.plot, s.label, Session.pendingCropBitmap,
             Session.pendingCandidates, Session.pendingScores, value, origin,
@@ -350,15 +349,25 @@ private fun AppBody() {
                     autoZone = null,
                     onConfirm = { cropped ->
                         scope.launch {
+                            // ПАТЧ AW: expected/sibling вычисляются до recognize и передаются в него
+                            val label = Session.labels.getOrNull(scr.step)
+                            val exp = if (Session.tariff == 2 && label == "Сумма") {
+                                val a = Session.results.getOrNull(0)?.value?.filter { it.isDigit() }?.toLongOrNull()
+                                val b = Session.results.getOrNull(1)?.value?.filter { it.isDigit() }?.toLongOrNull()
+                                if (a != null) (a + (b ?: 0L)).toString() else null
+                            } else null
+                            val sib = if (Session.tariff == 2 && label == "Т2")
+                                Session.results.getOrNull(0)?.value?.filter { it.isDigit() }?.ifEmpty { null }
+                            else null
+
                             val res = kotlinx.coroutines.withContext(Dispatchers.IO) {
-                                OcrEngine.recognize(cropped)
+                                OcrEngine.recognize(cropped, exp, sib)
                             }
                             Session.pendingCropBitmap = cropped
                             Session.pendingCandidates = res.candidates
                             Session.pendingScores = res.scores
                             Session.pendingBest = res.best
 
-                            // ПАТЧ H: вычисляем контекст шага для лога
                             Session.pendingDisplayType = withContext(Dispatchers.IO) {
                                 OcrEngine.displayTypeOf(cropped)
                             }
@@ -368,15 +377,8 @@ private fun AppBody() {
                             Session.pendingBrightness = withContext(Dispatchers.IO) {
                                 OcrEngine.brightnessOf(cropped)
                             }
-                            val label = Session.labels.getOrNull(scr.step)
-                            Session.pendingExpected = if (Session.tariff == 2 && label == "Сумма") {
-                                val a = Session.results.getOrNull(0)?.value?.filter { it.isDigit() }?.toLongOrNull()
-                                val b = Session.results.getOrNull(1)?.value?.filter { it.isDigit() }?.toLongOrNull()
-                                if (a != null) (a + (b ?: 0L)).toString() else null
-                            } else null
-                            Session.pendingSibling = if (Session.tariff == 2 && label == "Т2") {
-                                Session.results.getOrNull(0)?.value?.filter { it.isDigit() }?.ifEmpty { null }
-                            } else null
+                            Session.pendingExpected = exp
+                            Session.pendingSibling = sib
 
                             push(Screen.Confirm(scr.step))
                         }
