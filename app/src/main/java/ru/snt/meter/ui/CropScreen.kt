@@ -70,7 +70,12 @@ fun CropScreen(
     var bmp by remember(photoFile) { mutableStateOf<Bitmap?>(null) }
     var stroke by remember(photoFile) { mutableStateOf<List<Offset>>(emptyList()) }
     var drawing by remember(photoFile) { mutableStateOf(false) }
+    // ПАТЧ 6 (этап 1): последняя автозона хранится отдельно от «сброшенности»,
+    // кнопка «Автозона» больше не мёртвая после первого касания
     var autoFound by remember(photoFile) { mutableStateOf<Rect?>(null) }
+    var lastAuto by remember(photoFile) { mutableStateOf<Rect?>(null) }
+    // ПАТЧ 6: короткий штрих больше не сбрасывается молча — показываем подсказку
+    var strokeRejected by remember(photoFile) { mutableStateOf(false) }
     var containerSize by remember { mutableStateOf(IntSize.Zero) }
 
     LaunchedEffect(photoFile) {
@@ -92,6 +97,7 @@ fun CropScreen(
                 it.bottom.toFloat() / b.height
             )
         }
+        lastAuto = autoFound
     }
 
     // Область снимка внутри контейнера (ContentScale.Fit).
@@ -118,13 +124,14 @@ fun CropScreen(
     fun toAbsolute(f: Offset): Offset =
         Offset(fitRect.left + f.x * fitRect.width, fitRect.top + f.y * fitRect.height)
 
-    // Приоритет ручной зоны: любое касание стирает автозону.
+    // Приоритет ручной зоны: любое касание стирает автозону (lastAuto сохраняется).
     val gestureModifier = if (fitRect.width > 0f && fitRect.height > 0f) {
         Modifier.pointerInput(fitRect) {
             detectDragGestures(
                 onDragStart = { start ->
                     autoFound = null
                     drawing = true
+                    strokeRejected = false
                     stroke = listOf(fitFraction(start))
                 },
                 onDragEnd = {
@@ -135,9 +142,12 @@ fun CropScreen(
                         val maxX = pts.maxOf { it.x }
                         val minY = pts.minOf { it.y }
                         val maxY = pts.maxOf { it.y }
-                        if (maxX - minX < 0.03f || maxY - minY < 0.03f) stroke = emptyList()
+                        strokeRejected = (maxX - minX < 0.03f || maxY - minY < 0.03f)
+                        if (strokeRejected) stroke = emptyList()
                     } else {
+                        // одиночный тап без штриха — тоже просим обвести крупнее
                         stroke = emptyList()
+                        strokeRejected = pts.isNotEmpty()
                     }
                 },
                 onDragCancel = {
@@ -148,9 +158,11 @@ fun CropScreen(
                         val maxX = pts.maxOf { it.x }
                         val minY = pts.minOf { it.y }
                         val maxY = pts.maxOf { it.y }
-                        if (maxX - minX < 0.03f || maxY - minY < 0.03f) stroke = emptyList()
+                        strokeRejected = (maxX - minX < 0.03f || maxY - minY < 0.03f)
+                        if (strokeRejected) stroke = emptyList()
                     } else {
                         stroke = emptyList()
+                        strokeRejected = pts.isNotEmpty()
                     }
                 },
                 onDrag = { change, _ ->
@@ -241,18 +253,30 @@ fun CropScreen(
             }
         }
 
+        // ПАТЧ 6: подсказка вместо молчаливого сброса короткого штриха
+        if (strokeRejected) {
+            Text(
+                text = "Обведите цифры крупнее — линия слишком короткая",
+                color = HintColor,
+                fontSize = 14.sp
+            )
+        }
+
         Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
             Button(
                 onClick = {
-                    autoFound?.let { stroke = emptyList(); drawing = false }
+                    autoFound = lastAuto
+                    stroke = emptyList()
+                    drawing = false
+                    strokeRejected = false
                 },
-                enabled = autoFound != null,
+                enabled = lastAuto != null,
                 colors = btnColors,
                 modifier = Modifier.weight(1f)
             ) { Text("Автозона", fontSize = 15.sp) }
 
             Button(
-                onClick = { stroke = emptyList(); drawing = false },
+                onClick = { stroke = emptyList(); drawing = false; strokeRejected = false },
                 enabled = stroke.isNotEmpty(),
                 colors = btnColors,
                 modifier = Modifier.weight(1f)

@@ -18,7 +18,7 @@ import androidx.compose.ui.unit.sp
 import ru.snt.meter.Session
 
 @Composable
-fun ConfirmScreen(step: Int, onDone: (String) -> Unit, onCancel: () -> Unit) {
+fun ConfirmScreen(step: Int, onDone: (String, String) -> Unit, onCancel: () -> Unit) {
     val context = LocalContext.current
     val two = Session.tariff == 2
     val label = Session.labels.getOrNull(step) ?: "Показание"
@@ -45,7 +45,24 @@ fun ConfirmScreen(step: Int, onDone: (String) -> Unit, onCancel: () -> Unit) {
         context, Session.plot, label, baseRanked, expected, sibling
     )
 
-    var value by remember(ranked) { mutableStateOf(ranked.firstOrNull() ?: Session.pendingBest ?: "") }
+    // ПАТЧ 4 (этап 1): пин ожидания поверх Learner. Раньше Learner пересортировывал
+    // список после rankedFor и частое подтверждённое значение могло перепрыгнуть
+    // ожидание «Сумма = Т1 + Т2» — правило «ожидание первым» молча ломалось.
+    // Теперь точное ожидание гарантированно возвращается на первое место.
+    val exp = expected?.toLongOrNull()
+    val finalRanked = if (exp != null) {
+        val exact = ranked.firstOrNull { it.toLongOrNull() == exp }
+        if (exact != null) listOf(exact) + ranked.filterNot { it == exact } else ranked
+    } else ranked
+
+    var value by remember(finalRanked) {
+        mutableStateOf(finalRanked.firstOrNull() ?: Session.pendingBest ?: "")
+    }
+
+    // ПАТЧ 5 (этап 1): происхождение значения — выбран из вариантов или набран вручную.
+    // Вручную набранное надёжнее: Learner учитывает источник (вес 2 против 1),
+    // и только ручной ввод сдвигает порог «последнего показания».
+    var selectedFromList by remember { mutableStateOf(false) }
 
     // допустимы только целые числа от 1 до 999999
     val validReading = value.isNotEmpty() &&
@@ -76,7 +93,7 @@ fun ConfirmScreen(step: Int, onDone: (String) -> Unit, onCancel: () -> Unit) {
             )
         }
 
-        val cands = ranked.take(4)
+        val cands = finalRanked.take(4)
         if (cands.isNotEmpty()) {
             Text("Варианты распознавания — нажмите, чтобы подставить:",
                 style = MaterialTheme.typography.bodySmall)
@@ -86,7 +103,10 @@ fun ConfirmScreen(step: Int, onDone: (String) -> Unit, onCancel: () -> Unit) {
                     pair.forEach { c ->
                         val isBest = cardIndex == 0
                         Card(
-                            onClick = { value = c },
+                            onClick = {
+                                selectedFromList = true
+                                value = c
+                            },
                             shape = RoundedCornerShape(16.dp),
                             colors = CardDefaults.cardColors(
                                 containerColor = if (isBest) MaterialTheme.colorScheme.primaryContainer
@@ -127,7 +147,10 @@ fun ConfirmScreen(step: Int, onDone: (String) -> Unit, onCancel: () -> Unit) {
 
         OutlinedTextField(
             value = value,
-            onValueChange = { value = it.filter { c -> c.isDigit() }.take(6) },
+            onValueChange = {
+                selectedFromList = false
+                value = it.filter { c -> c.isDigit() }.take(6)
+            },
             label = { Text(label) },
             singleLine = true,
             textStyle = TextStyle(
@@ -166,9 +189,10 @@ fun ConfirmScreen(step: Int, onDone: (String) -> Unit, onCancel: () -> Unit) {
 
         val expVal = expected?.toLongOrNull()
         val entered = value.toLongOrNull()
-        // расхождение на единицы — почти всегда отброшенные дробные части Т1/Т2:
-        // предупреждаем только при существенном расхождении
-        val mismatchTol = maxOf(10L, (expVal ?: 0L) / 1000)
+        // ПАТЧ 7 (этап 1): расхождение на единицы — почти всегда отброшенные дробные
+        // части Т1/Т2, максимум пара единиц. Раньше допуск exp/1000 при 5-значных
+        // суммах разрешал расхождение в сотни единиц — слишком щедро. Фиксируем 10.
+        val mismatchTol = 10L
         if (expVal != null && entered != null &&
             kotlin.math.abs(entered - expVal) > mismatchTol
         ) {
@@ -180,7 +204,11 @@ fun ConfirmScreen(step: Int, onDone: (String) -> Unit, onCancel: () -> Unit) {
         Spacer(Modifier.weight(1f))
 
         Button(
-            onClick = { if (validReading) onDone(value) },
+            onClick = {
+                if (validReading) {
+                    onDone(value, if (selectedFromList) "SELECTED" else "TYPED")
+                }
+            },
             enabled = validReading,
             modifier = Modifier.fillMaxWidth()
         ) { Text(if (step == Session.results.size - 1) "Сохранить" else "Далее") }
