@@ -17,6 +17,9 @@ object Session {
     var pendingCropBitmap: android.graphics.Bitmap? = null
     /** Варианты распознавания. */
     var pendingCandidates: List<String> = emptyList()
+    /** ПАТЧ 4 (этап 1): веса вариантов, параллельно pendingCandidates —
+     *  идут в лог этапа 0 и в будущий единый скоринг. */
+    var pendingScores: List<Double> = emptyList()
     /** Лучший вариант. */
     var pendingBest: String? = null
 
@@ -41,6 +44,7 @@ object Session {
         pendingSourceFile = null
         pendingCropBitmap = null
         pendingCandidates = emptyList()
+        pendingScores = emptyList()
         pendingBest = null
         results.clear()
         manual = false

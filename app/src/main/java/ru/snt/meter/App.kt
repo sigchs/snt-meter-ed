@@ -20,10 +20,8 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
-import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
 import ru.snt.meter.ui.*
 
@@ -98,7 +96,7 @@ private fun AppBody() {
             }.getOrNull()
         }
 
-    fun saveReading(ctx: Context) {
+    suspend fun saveReading(ctx: Context) {
         val steps = Session.results
         val t1 = steps.getOrNull(0)?.value
         val t2 = if (Session.tariff == 2) steps.getOrNull(1)?.value else null
@@ -106,9 +104,7 @@ private fun AppBody() {
         // страховка: фото шага есть, а кроп ещё не построен — досоздаём перед сохранением
         steps.forEachIndexed { i, s ->
             if (s.crop == null && s.photoFile != null) {
-                val crop = runBlocking {
-                    withContext(Dispatchers.IO) { autoCropOf(s.photoFile!!) }
-                }
+                val crop = autoCropOf(s.photoFile!!)
                 if (crop != null) Session.results[i] = Session.results[i].copy(crop = crop)
             }
         }
@@ -151,10 +147,16 @@ private fun AppBody() {
         }
     }
 
-    fun finishStep(step: Int, value: String) {
+    fun finishStep(step: Int, value: String, origin: String) {
         val i = step.coerceIn(0, Session.results.size - 1)
         val s = Session.results[i]
-        // кроп переезжает в шаг до очистки pending-полей
+        // лог этапа 0: ДО очистки pending-полей
+        OcrLog.append(
+            context, Session.plot, s.label, Session.pendingCropBitmap,
+            Session.pendingCandidates, Session.pendingScores, value, origin
+        )
+        // обучение: подтверждение пополняет частоты с учётом источника значения
+        Learner.record(context, Session.plot, s.label, value, origin)
         Session.results[i] = s.copy(
             value = value,
             photoFile = Session.pendingSourceFile ?: s.photoFile,
@@ -163,6 +165,7 @@ private fun AppBody() {
         Session.pendingSourceFile = null
         Session.pendingCropBitmap = null
         Session.pendingCandidates = emptyList()
+        Session.pendingScores = emptyList()
         Session.pendingBest = null
         if (i == Session.results.size - 1) {
             // сверка "Сумма = Т1 + Т2" для двухтарифного счётчика
@@ -175,9 +178,12 @@ private fun AppBody() {
                     return
                 }
             }
-            saveReading(context)
-            goHome()
-            push(Screen.Saved)
+            // сохранение без блокировки UI-потока
+            scope.launch {
+                saveReading(context)
+                goHome()
+                push(Screen.Saved)
+            }
         } else {
             goHome()
             push(Screen.Capture(i + 1))
@@ -196,9 +202,11 @@ private fun AppBody() {
                 return
             }
         }
-        saveReading(context)
-        goHome()
-        push(Screen.Saved)
+        scope.launch {
+            saveReading(context)
+            goHome()
+            push(Screen.Saved)
+        }
     }
 
     // системная кнопка "Назад"
@@ -235,14 +243,18 @@ private fun AppBody() {
                 TextButton(onClick = {
                     sumDiff = null
                     Session.results[lastIdx] = Session.results[lastIdx].copy(value = d.first.toString())
-                    saveReading(context); goHome(); push(Screen.Saved)
+                    scope.launch {
+                        saveReading(context); goHome(); push(Screen.Saved)
+                    }
                 }) { Text("Подставить " + d.first) }
             },
             dismissButton = {
                 Column {
                     TextButton(onClick = {
                         sumDiff = null
-                        saveReading(context); goHome(); push(Screen.Saved)
+                        scope.launch {
+                            saveReading(context); goHome(); push(Screen.Saved)
+                        }
                     }) { Text("Оставить как есть") }
                     TextButton(onClick = {
                         sumDiff = null
@@ -334,6 +346,7 @@ private fun AppBody() {
                             }
                             Session.pendingCropBitmap = cropped
                             Session.pendingCandidates = res.candidates
+                            Session.pendingScores = res.scores
                             Session.pendingBest = res.best
                             push(Screen.Confirm(scr.step))
                         }
@@ -345,7 +358,7 @@ private fun AppBody() {
 
         is Screen.Confirm -> ConfirmScreen(
             step = scr.step,
-            onDone = { value -> finishStep(scr.step, value) },
+            onDone = { value, origin -> finishStep(scr.step, value, origin) },
             onCancel = { pop() }
         )
 
