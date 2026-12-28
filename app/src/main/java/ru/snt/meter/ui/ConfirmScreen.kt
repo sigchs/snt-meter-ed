@@ -11,6 +11,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
@@ -193,6 +194,18 @@ fun ConfirmScreen(step: Int, onDone: (String, String) -> Unit, onCancel: () -> U
             isError = value.isNotEmpty() && !validReading,
             modifier = Modifier.fillMaxWidth()
         )
+
+        val segDbg = Session.pendingSegDebug
+        if (Session.pendingDisplayType == "UNKNOWN" && !segDbg.isNullOrEmpty()) {
+            Text(
+                text = "segDebug: " + segDbg,
+                style = MaterialTheme.typography.labelSmall,
+                fontFamily = FontFamily.Monospace,
+                color = Color(0xFFD8B4FE),
+                maxLines = 3,
+                modifier = Modifier.fillMaxWidth()
+            )
+        }
 
         val expVal = expected?.toLongOrNull()
         val entered = value.toLongOrNull()
