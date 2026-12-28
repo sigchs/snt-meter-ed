@@ -561,6 +561,10 @@ object OcrEngine {
             val sl = sibling.length
             list = list.sortedByDescending { if (it.length == sl) 1 else 0 }
         }
+        // ПАТЧ BW: 3-значные уступают 4–5-значным
+        if (list.any { it.length >= 4 }) {
+            list = list.sortedByDescending { if (it.length >= 4) 1 else 0 }
+        }
         list = list.sortedByDescending { v ->
             val longer = list.filter { it != v && it.length > v.length && it.startsWith(v) }
             if (longer.isEmpty()) {
@@ -610,7 +614,7 @@ object OcrEngine {
     }
 
     private val LABEL_LINE = Regex(
-        "(?i)(гост|меркурий|энергомера|neva|мир|eac|имп|imp|а\\s*=|230\\s*v|50\\s*hz|kw|ce\\s*\\d{2,3})"
+        "(?i)(гост|меркурий|энергомера|neva|мир|eac|имп|imp|а\\s*=|230\\s*v|50\\s*hz|kw|ce\\s*\\d{2,3}|тариф)"
     )
 
     private fun labelVeto(text: String): Double =
@@ -695,6 +699,14 @@ object OcrEngine {
                 )
                 val gluedMul = if (looksGlued) 0.6 else 1.0
                 add(num, (base + topBonus + hBonus) * mul * gluedMul)
+
+                // ПАТЧ BV: для 6-значного с дробью — префиксы 4–5 как кандидаты
+                if (num.length == 6 && hasFraction) {
+                    val p5 = num.dropLast(1)
+                    val p4 = num.dropLast(2)
+                    if (isValidReading(p5) && !allNums.contains(p5)) add(p5, 40.0 * mul)
+                    if (isValidReading(p4) && !allNums.contains(p4)) add(p4, 30.0 * mul)
+                }
             }
         }
 
@@ -777,10 +789,10 @@ object OcrEngine {
             )
         } else src
 
+        // ПАТЧ CC: на барабане — полоса цифр внутри trimmed
         redTrim(base)?.let { trimmed ->
-            val bandTop = (trimmed.height * 0.20f).roundToInt()
-            val bandBottom = (trimmed.height * 0.80f).roundToInt()
-            return@withContext android.graphics.Rect(0, bandTop, trimmed.width, bandBottom)
+            val band = findDigitBand(trimmed)
+            return@withContext band ?: android.graphics.Rect(0, trimmed.height / 4, trimmed.width, trimmed.height * 3 / 4)
         }
 
         val cands = mutableListOf<Pair<android.graphics.Rect, Int>>()
@@ -795,12 +807,51 @@ object OcrEngine {
         if (cands.isEmpty()) {
             findSegmentBand(base) ?: android.graphics.Rect(0, 0, base.width, (base.height * 0.66f).roundToInt())
         } else {
+            // ПАТЧ CD: штраф за большие зоны
             cands.maxByOrNull { (r, ml) ->
                 val digits = segDigitsOf(base, r)
                 val noisy = isLabelRect(base, r)
-                if (ml < 0) 100.0 + digits * 10.0 - (if (noisy) 50.0 else 0.0)
-                else ml * 10.0 + digits * 10.0 - (if (noisy) 50.0 else 0.0)
+                val area = (r.width().toFloat() * r.height()) / (base.width * base.height)
+                val areaPenalty = if (area > 0.5f) (area - 0.5f) * 200.0 else 0.0
+                (if (ml < 0) 100.0 else ml * 10.0) + digits * 10.0
+                    - (if (noisy) 50.0 else 0.0) - areaPenalty
             }!!.first
+        }
+    }
+
+    private fun findDigitBand(src: Bitmap): android.graphics.Rect? {
+        return try {
+            val w = src.width
+            val h = src.height
+            if (w < 20 || h < 20) return null
+            val px = IntArray(w * h)
+            src.getPixels(px, 0, w, 0, 0, w, h)
+            val rowLight = IntArray(h)
+            for (y in 0 until h) {
+                var c = 0
+                for (x in 0 until w) {
+                    val p = px[y * w + x]
+                    val v = (Color.red(p) + Color.green(p) + Color.blue(p)) / 3
+                    if (v > 160) c++
+                }
+                rowLight[y] = c
+            }
+            val maxRow = rowLight.maxOrNull() ?: 0
+            if (maxRow < 3) return null
+            val thr = (maxRow * 0.35).roundToInt()
+            var y0 = -1
+            var y1 = -1
+            for (y in 0 until h) {
+                if (rowLight[y] >= thr) { y0 = y; break }
+            }
+            for (y in h - 1 downTo 0) {
+                if (rowLight[y] >= thr) { y1 = y; break }
+            }
+            if (y0 < 0 || y1 <= y0) return null
+            val pad = ((y1 - y0) * 0.15).roundToInt().coerceAtLeast(2)
+            android.graphics.Rect(0, max(0, y0 - pad), w, min(h, y1 + pad))
+        } catch (e: Exception) {
+            null
         }
     }
 
@@ -874,7 +925,10 @@ object OcrEngine {
             lines.forEach { ln ->
                 val cur = clusters.lastOrNull()
                 val avgH = cur?.map { it.rect.height() }?.average() ?: 0.0
-                if (cur != null &&
+                val isLetterLine = ln.text.any { c -> c.isLetter() }
+                val prevIsLetter = cur?.lastOrNull()?.text?.any { c -> c.isLetter() } == true
+                // ПАТЧ CB: буквенная строка разрывает кластер
+                if (cur != null && !isLetterLine && !prevIsLetter &&
                     ln.rect.top - cur.last().rect.bottom < 1.2 * max(avgH, ln.rect.height().toDouble())
                 ) {
                     cur.add(ln)
@@ -889,27 +943,22 @@ object OcrEngine {
                     val avgY = cl.map { (it.rect.top + it.rect.bottom) / 2.0 }.average() / src.height
                     (digitSum - letterPenalty) * (1.3 - avgY)
                 } ?: return@withContext null
-            var l = bestCluster.minOf { it.rect.left }
-            var t = bestCluster.minOf { it.rect.top }
-            var r = bestCluster.maxOf { it.rect.right }
-            var b = bestCluster.maxOf { it.rect.bottom }
-            var weight = bestCluster.sumOf { it.weight }
-            if ((r - l) > src.width * 0.85 || (b - t) > src.height * 0.85) {
-                val single = bestCluster.maxByOrNull { it.weight } ?: return@withContext null
-                l = single.rect.left
-                t = single.rect.top
-                r = single.rect.right
-                b = single.rect.bottom
-                weight = single.weight
-            }
-            val dw = ((r - l) * 0.15).roundToInt()
-            val dhTop = ((b - t) * 0.35).roundToInt().coerceAtLeast(src.height / 25)
-            val dhBottom = ((b - t) * 0.15).roundToInt().coerceAtLeast(src.height / 40)
+
+            // ПАТЧ CA: только цифровые строки, без буквенных, минимальные отступы
+            val digitOnly = bestCluster.filterNot { ln -> ln.text.any { c -> c.isLetter() } }
+            val boxSource = digitOnly.ifEmpty { bestCluster }
+            val l = boxSource.minOf { it.rect.left }
+            val t = boxSource.minOf { it.rect.top }
+            val r = boxSource.maxOf { it.rect.right }
+            val b = boxSource.maxOf { it.rect.bottom }
+            val weight = bestCluster.sumOf { it.weight }
+            val dw = ((r - l) * 0.10).roundToInt()
+            val dh = ((b - t) * 0.15).roundToInt().coerceAtLeast(src.height / 50)
             android.graphics.Rect(
                 max(0, l - dw),
-                max(0, t - dhTop),
+                max(0, t - dh),
                 min(src.width, r + dw),
-                min(src.height, b + dhBottom)
+                min(src.height, b + dh)
             ) to weight
         } catch (e: Exception) {
             null
@@ -1022,8 +1071,9 @@ object OcrEngine {
             val r = valid.maxOf { it.x1 }
             val t = valid.minOf { it.y0 }
             val b = valid.maxOf { it.y1 }
-            val dw = ((r - l) * 0.15).roundToInt()
-            val dh = ((b - t) * 0.60).roundToInt().coerceAtLeast(h / 17)
+            // ПАТЧ CE: меньшие отступы
+            val dw = ((r - l) * 0.08).roundToInt()
+            val dh = ((b - t) * 0.12).roundToInt().coerceAtLeast(h / 50)
             android.graphics.Rect(
                 max(0, l - dw),
                 max(0, t - dh),
