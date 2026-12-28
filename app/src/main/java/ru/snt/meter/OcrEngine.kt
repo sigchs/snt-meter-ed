@@ -21,6 +21,10 @@ object OcrEngine {
         val scores: List<Double>
     )
 
+    /** Диагностика последнего вызова sevenSegmentReads — для лога/экрана. */
+    @Volatile
+    var lastSegDebug: String? = null
+
     private val recognizer by lazy {
         TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS)
     }
@@ -413,6 +417,7 @@ object OcrEngine {
     private class SegCell(val x0: Int, val x1: Int, val y0: Int, val y1: Int)
 
     private fun sevenSegmentReads(src: Bitmap): List<Pair<String, Int>> {
+        val dbg = StringBuilder()
         return try {
             val targetH = 150
             val bmp = if (src.height in 1 until targetH) {
@@ -425,12 +430,14 @@ object OcrEngine {
             } else src
             val w = bmp.width
             val h = bmp.height
-            if (w < 40 || h < 30) return emptyList()
+            dbg.append("size=${w}x$h;")
+            if (w < 40 || h < 30) { dbg.append("fail=size;"); lastSegDebug = dbg.toString(); return emptyList() }
             val greenless = try { greenBgTrim(bmp) } catch (e: Exception) { bmp }
             val norm = try { localNorm(greenless, 0.15f) } catch (e: Exception) { greenless }
             val gray = toGrayscale(norm, invert = false)
             val hist = histogramOf(gray)
             val thr = segmentThreshold(hist)
+            dbg.append("thr=$thr;")
             val px = IntArray(w * h)
             gray.getPixels(px, 0, w, 0, 0, w, h)
             val ink = BooleanArray(w * h)
@@ -443,7 +450,8 @@ object OcrEngine {
                 for (i in ink.indices) ink[i] = !ink[i]
                 inkCount = w * h - inkCount
             }
-            if (inkCount < 25) return emptyList()
+            dbg.append("ink=$inkCount;")
+            if (inkCount < 25) { dbg.append("fail=ink;"); lastSegDebug = dbg.toString(); return emptyList() }
             val colInk = IntArray(w)
             for (x in 0 until w) {
                 for (y in 0 until h) {
@@ -468,7 +476,8 @@ object OcrEngine {
                 }
             }
             if (start >= 0) runs.add(SegRun(start, w - 1))
-            if (runs.isEmpty()) return emptyList()
+            dbg.append("runs=${runs.size};")
+            if (runs.isEmpty()) { dbg.append("fail=runs;"); lastSegDebug = dbg.toString(); return emptyList() }
             val cells = mutableListOf<SegCell>()
             for (r in runs) {
                 var y0 = h
@@ -483,14 +492,18 @@ object OcrEngine {
                 }
                 if (y1 > y0) cells.add(SegCell(r.x0, r.x1, y0, y1))
             }
-            if (cells.isEmpty()) return emptyList()
+            dbg.append("cells=${cells.size};")
+            if (cells.isEmpty()) { dbg.append("fail=cells;"); lastSegDebug = dbg.toString(); return emptyList() }
             val maxH = cells.maxOf { it.y1 - it.y0 }
-            if (maxH > h * 0.92) return emptyList()
+            dbg.append("maxH=$maxH/h=$h;")
+            if (maxH > h * 0.92) { dbg.append("fail=maxH;"); lastSegDebug = dbg.toString(); return emptyList() }
             val digitCells = cells.filter { it.y1 - it.y0 >= maxH * 0.55 }
-            if (digitCells.isEmpty()) return emptyList()
+            dbg.append("digitCells=${digitCells.size};")
+            if (digitCells.isEmpty()) { dbg.append("fail=digitCells;"); lastSegDebug = dbg.toString(); return emptyList() }
             val maxBottom = digitCells.maxOf { it.y1 }
             val widths = digitCells.map { it.x1 - it.x0 }.sorted()
             val medW = widths[widths.size / 2].coerceAtLeast(3)
+            dbg.append("medW=$medW;")
             fun frac(c: SegCell, xa: Double, xb: Double, ya: Double, yb: Double): Double {
                 val l = Math.round(c.x0 + (c.x1 - c.x0) * xa).toInt()
                 val r2 = Math.round(c.x0 + (c.x1 - c.x0) * xb).toInt()
@@ -533,20 +546,32 @@ object OcrEngine {
                         append(if (isOn(c, 0.28, 0.72, 0.40, 0.60)) '1' else '0')
                     }
                 }
+                dbg.append("m[$mask];")
                 if (SEG_MASKS.containsKey(mask)) {
                     sb.append(SEG_MASKS[mask]!!)
                 } else {
                     val near = nearestMask(mask)
-                    if (near == null || near.second > 2) return emptyList()
-                    if (near.second == 2 && fuzzy >= 1) return emptyList()
+                    if (near == null || near.second > 2) {
+                        dbg.append("fail=mask;")
+                        lastSegDebug = dbg.toString()
+                        return emptyList()
+                    }
+                    if (near.second == 2 && fuzzy >= 1) {
+                        dbg.append("fail=fuzzy;")
+                        lastSegDebug = dbg.toString()
+                        return emptyList()
+                    }
                     sb.append(near.first)
                     fuzzy += near.second
                 }
                 digits++
             }
-            if (digits == 0) return emptyList()
+            dbg.append("digits=$digits;str=$sb;")
+            if (digits == 0) { dbg.append("fail=digits0;"); lastSegDebug = dbg.toString(); return emptyList() }
+            lastSegDebug = dbg.toString()
             listOf(sb.toString() to fuzzy)
         } catch (e: Exception) {
+            lastSegDebug = "exception:${e.message}"
             emptyList()
         }
     }
@@ -561,7 +586,6 @@ object OcrEngine {
             val sl = sibling.length
             list = list.sortedByDescending { if (it.length == sl) 1 else 0 }
         }
-        // ПАТЧ BW: 3-значные уступают 4–5-значным
         if (list.any { it.length >= 4 }) {
             list = list.sortedByDescending { if (it.length >= 4) 1 else 0 }
         }
@@ -699,8 +723,6 @@ object OcrEngine {
                 )
                 val gluedMul = if (looksGlued) 0.6 else 1.0
                 add(num, (base + topBonus + hBonus) * mul * gluedMul)
-
-                // ПАТЧ BV: для 6-значного с дробью — префиксы 4–5 как кандидаты
                 if (num.length == 6 && hasFraction) {
                     val p5 = num.dropLast(1)
                     val p4 = num.dropLast(2)
@@ -789,7 +811,6 @@ object OcrEngine {
             )
         } else src
 
-        // ПАТЧ CC: на барабане — полоса цифр внутри trimmed
         redTrim(base)?.let { trimmed ->
             val band = findDigitBand(trimmed)
             return@withContext band ?: android.graphics.Rect(0, trimmed.height / 4, trimmed.width, trimmed.height * 3 / 4)
@@ -807,7 +828,6 @@ object OcrEngine {
         if (cands.isEmpty()) {
             findSegmentBand(base) ?: android.graphics.Rect(0, 0, base.width, (base.height * 0.66f).roundToInt())
         } else {
-            // ПАТЧ CD: штраф за большие зоны
             cands.maxByOrNull { (r, ml) ->
                 val digits = segDigitsOf(base, r)
                 val noisy = isLabelRect(base, r)
@@ -927,7 +947,6 @@ object OcrEngine {
                 val avgH = cur?.map { it.rect.height() }?.average() ?: 0.0
                 val isLetterLine = ln.text.any { c -> c.isLetter() }
                 val prevIsLetter = cur?.lastOrNull()?.text?.any { c -> c.isLetter() } == true
-                // ПАТЧ CB: буквенная строка разрывает кластер
                 if (cur != null && !isLetterLine && !prevIsLetter &&
                     ln.rect.top - cur.last().rect.bottom < 1.2 * max(avgH, ln.rect.height().toDouble())
                 ) {
@@ -943,8 +962,6 @@ object OcrEngine {
                     val avgY = cl.map { (it.rect.top + it.rect.bottom) / 2.0 }.average() / src.height
                     (digitSum - letterPenalty) * (1.3 - avgY)
                 } ?: return@withContext null
-
-            // ПАТЧ CA: только цифровые строки, без буквенных, минимальные отступы
             val digitOnly = bestCluster.filterNot { ln -> ln.text.any { c -> c.isLetter() } }
             val boxSource = digitOnly.ifEmpty { bestCluster }
             val l = boxSource.minOf { it.rect.left }
@@ -1071,7 +1088,6 @@ object OcrEngine {
             val r = valid.maxOf { it.x1 }
             val t = valid.minOf { it.y0 }
             val b = valid.maxOf { it.y1 }
-            // ПАТЧ CE: меньшие отступы
             val dw = ((r - l) * 0.08).roundToInt()
             val dh = ((b - t) * 0.12).roundToInt().coerceAtLeast(h / 50)
             android.graphics.Rect(
