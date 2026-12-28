@@ -41,23 +41,17 @@ fun ConfirmScreen(step: Int, onDone: (String, String) -> Unit, onCancel: () -> U
         Session.pendingSibling = sibling
     }
 
-    val baseRanked = ru.snt.meter.OcrEngine.rankedFor(Session.pendingCandidates, expected, sibling)
-    val ranked = ru.snt.meter.Learner.rankFor(
-        context, Session.plot, label, baseRanked, expected, sibling
+    val finalRanked = ru.snt.meter.Validator.rank(
+        context, Session.plot, label,
+        Session.pendingCandidates, Session.pendingScores,
+        expected, sibling
     )
 
-    val exp = expected?.toLongOrNull()
-    val finalRanked = if (exp != null) {
-        val exact = ranked.firstOrNull { v ->
-            v.toLongOrNull()?.let { kotlin.math.abs(it - exp) <= 10 } == true
-        }
-        if (exact != null) listOf(exact) + ranked.filterNot { it == exact } else ranked
-    } else ranked
+    val bestCandidate = finalRanked.firstOrNull()
+    val bestScore = Session.pendingScores.firstOrNull()
+    val autoFill = if (ru.snt.meter.Validator.isConfident(bestCandidate, bestScore))
+        bestCandidate else null
 
-    val autoFill = finalRanked.firstOrNull()?.takeIf { v ->
-        v.toLongOrNull()?.let { it in 1..ru.snt.meter.OcrEngine.MAX_READING } == true &&
-            !ru.snt.meter.OcrEngine.isPhantomValue(v)
-    }
     var value by remember(finalRanked) {
         mutableStateOf(
             autoFill
@@ -110,11 +104,9 @@ fun ConfirmScreen(step: Int, onDone: (String, String) -> Unit, onCancel: () -> U
                             },
                             shape = RoundedCornerShape(16.dp),
                             colors = CardDefaults.cardColors(
-                                containerColor = when {
-                                    isBest && !phantom -> MaterialTheme.colorScheme.primaryContainer
-                                    phantom -> MaterialTheme.colorScheme.surfaceVariant
-                                    else -> MaterialTheme.colorScheme.surfaceVariant
-                                }
+                                containerColor = if (isBest && !phantom)
+                                    MaterialTheme.colorScheme.primaryContainer
+                                else MaterialTheme.colorScheme.surfaceVariant
                             ),
                             modifier = Modifier.weight(1f)
                         ) {
@@ -195,8 +187,9 @@ fun ConfirmScreen(step: Int, onDone: (String, String) -> Unit, onCancel: () -> U
             modifier = Modifier.fillMaxWidth()
         )
 
+        // Диагностика сегментного декодера
         val segDbg = Session.pendingSegDebug
-        if (Session.pendingDisplayType == "UNKNOWN" && !segDbg.isNullOrEmpty()) {
+        if (!segDbg.isNullOrEmpty()) {
             Text(
                 text = "segDebug: " + segDbg,
                 style = MaterialTheme.typography.labelSmall,
@@ -207,6 +200,7 @@ fun ConfirmScreen(step: Int, onDone: (String, String) -> Unit, onCancel: () -> U
             )
         }
 
+        // Подсказка по сумме
         val expVal = expected?.toLongOrNull()
         val entered = value.toLongOrNull()
         val mismatchTol = 10L
