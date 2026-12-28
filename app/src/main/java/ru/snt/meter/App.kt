@@ -306,6 +306,7 @@ private fun AppBody() {
                     pop()
                 }
             } else {
+                // авто-зону ищет сам CropScreen (единственный источник правды)
                 CropScreen(
                     photoFile = src,
                     autoZone = null,
