@@ -29,7 +29,6 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import ru.snt.meter.ui.*
 
-/** Число из строки без нецифровых символов — как в Excel-экспорте. */
 private fun digitsLong(s: String?): Long? = s?.filter { it.isDigit() }?.toLongOrNull()
 
 sealed class Screen {
@@ -42,7 +41,6 @@ sealed class Screen {
     object Saved : Screen()
 }
 
-// Приглушённая тёмная палитра: без белого и без ярких цветов
 private val AppColors = androidx.compose.material3.darkColorScheme(
     primary = Color(0xFFB3A5DE),
     onPrimary = Color(0xFF221E2E),
@@ -84,13 +82,10 @@ private fun AppBody() {
 
     val current = backStack.last()
 
-    // сверка "Сумма = Т1 + Т2" для двухтарифного счётчика: (вычислено, введено)
     var sumDiff by remember { mutableStateOf<Pair<Long, Long>?>(null) }
 
-    // автоочистка записей старше трёх месяцев при запуске
     LaunchedEffect(Unit) { Repo.cleanup(context) }
 
-    /** Кроп по автозоне для снимка без экрана обрезки (ручной режим, страховка при сохранении). */
     suspend fun autoCropOf(file: java.io.File): android.graphics.Bitmap? =
         withContext(Dispatchers.IO) {
             runCatching {
@@ -105,14 +100,12 @@ private fun AppBody() {
         val t1 = steps.getOrNull(0)?.value
         val t2 = if (Session.tariff == 2) steps.getOrNull(1)?.value else null
         val sum = if (Session.tariff == 2) steps.getOrNull(2)?.value else t1
-        // страховка: фото шага есть, а кроп ещё не построен — досоздаём перед сохранением
         steps.forEachIndexed { i, s ->
             if (s.crop == null && s.photoFile != null) {
                 val crop = autoCropOf(s.photoFile!!)
                 if (crop != null) Session.results[i] = Session.results[i].copy(crop = crop)
             }
         }
-        // имена фото в альбоме: "уч 5, Т1.jpg" / "уч 5, Т2.jpg" / "уч 5, Сумма.jpg"
         val photos = mutableListOf<java.io.File>()
         val crops = mutableListOf<android.graphics.Bitmap?>()
         steps.forEachIndexed { i, s ->
@@ -133,7 +126,6 @@ private fun AppBody() {
             val i = step.coerceIn(0, Session.results.size - 1)
             val s = Session.results[i]
             Session.results[i] = s.copy(photoFile = file, fromGallery = fromGallery)
-            // в ручном режиме экран кропа не открывается: кроп строим по автозоне в фоне
             scope.launch {
                 val crop = withContext(Dispatchers.IO) { autoCropOf(file) }
                 if (crop != null) {
@@ -143,7 +135,6 @@ private fun AppBody() {
                     }
                 }
             }
-            // после снимка с камеры возвращаемся к списку шагов
             if (backStack.lastOrNull() is Screen.Camera) pop()
         } else {
             Session.pendingSourceFile = file
@@ -154,12 +145,16 @@ private fun AppBody() {
     fun finishStep(step: Int, value: String, origin: String) {
         val i = step.coerceIn(0, Session.results.size - 1)
         val s = Session.results[i]
-        // лог этапа 0: ДО очистки pending-полей
+        // ПАТЧ H: передаём новые поля в лог
         OcrLog.append(
             context, Session.plot, s.label, Session.pendingCropBitmap,
-            Session.pendingCandidates, Session.pendingScores, value, origin
+            Session.pendingCandidates, Session.pendingScores, value, origin,
+            displayType = Session.pendingDisplayType,
+            expected = Session.pendingExpected,
+            sibling = Session.pendingSibling,
+            blurScore = Session.pendingBlurScore,
+            brightness = Session.pendingBrightness
         )
-        // обучение: подтверждение пополняет частоты с учётом источника значения
         Learner.record(context, Session.plot, s.label, value, origin)
         Session.results[i] = s.copy(
             value = value,
@@ -171,8 +166,12 @@ private fun AppBody() {
         Session.pendingCandidates = emptyList()
         Session.pendingScores = emptyList()
         Session.pendingBest = null
+        Session.pendingExpected = null
+        Session.pendingSibling = null
+        Session.pendingDisplayType = null
+        Session.pendingBlurScore = null
+        Session.pendingBrightness = null
         if (i == Session.results.size - 1) {
-            // сверка "Сумма = Т1 + Т2" для двухтарифного счётчика
             if (Session.tariff == 2) {
                 val calc = digitsLong(Session.results.getOrNull(0)?.value)
                     ?.let { a -> digitsLong(Session.results.getOrNull(1)?.value)?.let { a + it } }
@@ -182,7 +181,6 @@ private fun AppBody() {
                     return
                 }
             }
-            // сохранение без блокировки UI-потока
             scope.launch {
                 saveReading(context)
                 goHome()
@@ -194,7 +192,6 @@ private fun AppBody() {
         }
     }
 
-    /** Сохранение с проверкой суммы: и из finishStep, и с кнопки "Сохранить". */
     fun trySave() {
         val steps = Session.results
         if (Session.tariff == 2) {
@@ -213,7 +210,6 @@ private fun AppBody() {
         }
     }
 
-    // системная кнопка "Назад"
     var exitAsk by remember { mutableStateOf(false) }
     BackHandler(enabled = true) {
         val home = current as? Screen.Home
@@ -309,7 +305,6 @@ private fun AppBody() {
                     } else {
                         JournalScreen(modifier = Modifier.fillMaxSize())
                     }
-                    // экспорт журнала распознавания: на обеих вкладках, над панелью навигации
                     OcrExportButton(
                         modifier = Modifier
                             .align(Alignment.BottomEnd)
@@ -329,7 +324,6 @@ private fun AppBody() {
             onPhoto = { st, file, fromGallery -> photoTaken(st, file, fromGallery) },
             onStartCamera = { st -> push(Screen.Camera(st)) },
             onJump = { st ->
-                // переход к другому шагу фото в ручном режиме
                 if (backStack.lastOrNull() is Screen.Capture) {
                     backStack = backStack.dropLast(1) + Screen.Capture(st)
                 }
@@ -351,7 +345,6 @@ private fun AppBody() {
                     pop()
                 }
             } else {
-                // зона считается внутри CropScreen (Dispatchers.IO) и приходит уже в долях снимка
                 CropScreen(
                     photoFile = src,
                     autoZone = null,
@@ -364,6 +357,27 @@ private fun AppBody() {
                             Session.pendingCandidates = res.candidates
                             Session.pendingScores = res.scores
                             Session.pendingBest = res.best
+
+                            // ПАТЧ H: вычисляем контекст шага для лога
+                            Session.pendingDisplayType = withContext(Dispatchers.IO) {
+                                OcrEngine.displayTypeOf(cropped)
+                            }
+                            Session.pendingBlurScore = withContext(Dispatchers.IO) {
+                                OcrEngine.blurScoreOf(cropped)
+                            }
+                            Session.pendingBrightness = withContext(Dispatchers.IO) {
+                                OcrEngine.brightnessOf(cropped)
+                            }
+                            val label = Session.labels.getOrNull(scr.step)
+                            Session.pendingExpected = if (Session.tariff == 2 && label == "Сумма") {
+                                val a = Session.results.getOrNull(0)?.value?.filter { it.isDigit() }?.toLongOrNull()
+                                val b = Session.results.getOrNull(1)?.value?.filter { it.isDigit() }?.toLongOrNull()
+                                if (a != null) (a + (b ?: 0L)).toString() else null
+                            } else null
+                            Session.pendingSibling = if (Session.tariff == 2 && label == "Т2") {
+                                Session.results.getOrNull(0)?.value?.filter { it.isDigit() }?.ifEmpty { null }
+                            } else null
+
                             push(Screen.Confirm(scr.step))
                         }
                     },
