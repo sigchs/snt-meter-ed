@@ -23,7 +23,6 @@ fun ConfirmScreen(step: Int, onDone: (String, String) -> Unit, onCancel: () -> U
     val two = Session.tariff == 2
     val label = Session.labels.getOrNull(step) ?: "Показание"
 
-    // для "Сумма": ожидание = Т1 + Т2
     val expected: String? = if (two && label == "Сумма") {
         val a = Session.results.getOrNull(0)?.value?.filter { it.isDigit() } ?: ""
         val b = Session.results.getOrNull(1)?.value?.filter { it.isDigit() } ?: ""
@@ -32,24 +31,20 @@ fun ConfirmScreen(step: Int, onDone: (String, String) -> Unit, onCancel: () -> U
         } catch (e: Exception) { null }
     } else null
 
-    // соседнее поле для контекстного ранжирования: Т2 подбирается по разрядности Т1
     val sibling: String? = if (two && label == "Т2") {
         Session.results.getOrNull(0)?.value?.filter { it.isDigit() }?.ifEmpty { null }
     } else null
 
-    // ПАТЧ H: фиксируем контекст шага в Session — уйдёт в OcrLog.append при сохранении
     LaunchedEffect(step, expected, sibling) {
         Session.pendingExpected = expected
         Session.pendingSibling = sibling
     }
 
-    // ПАТЧ G: фантомы отфильтрованы в Learner, но и здесь подстрахуемся
     val baseRanked = ru.snt.meter.OcrEngine.rankedFor(Session.pendingCandidates, expected, sibling)
     val ranked = ru.snt.meter.Learner.rankFor(
         context, Session.plot, label, baseRanked, expected, sibling
     )
 
-    // ПАТЧ 4 (этап 1): пин ожидания поверх Learner, теперь с допуском ±10
     val exp = expected?.toLongOrNull()
     val finalRanked = if (exp != null) {
         val exact = ranked.firstOrNull { v ->
@@ -58,7 +53,6 @@ fun ConfirmScreen(step: Int, onDone: (String, String) -> Unit, onCancel: () -> U
         if (exact != null) listOf(exact) + ranked.filterNot { it == exact } else ranked
     } else ranked
 
-    // ПАТЧ D: не автоподставляем фантом в поле ввода
     val autoFill = finalRanked.firstOrNull()?.takeIf { v ->
         v.toLongOrNull()?.let { it in 1..ru.snt.meter.OcrEngine.MAX_READING } == true &&
             !ru.snt.meter.OcrEngine.isPhantomValue(v)
