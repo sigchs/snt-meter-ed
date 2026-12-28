@@ -312,6 +312,11 @@ private fun AppBody() {
                             .align(Alignment.BottomEnd)
                             .padding(end = 16.dp, bottom = 16.dp)
                     )
+                    TunerButton(
+                        modifier = Modifier
+                            .align(Alignment.BottomStart)
+                            .padding(start = 16.dp, bottom = 16.dp)
+                    )
                 }
             }
         }
