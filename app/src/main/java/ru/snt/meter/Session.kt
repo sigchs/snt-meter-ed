@@ -23,6 +23,13 @@ object Session {
     /** Лучший вариант. */
     var pendingBest: String? = null
 
+    /** ПАТЧ H: контекст шага на момент распознавания — идёт в OcrLog. */
+    var pendingExpected: String? = null
+    var pendingSibling: String? = null
+    var pendingDisplayType: String? = null
+    var pendingBlurScore: Float? = null
+    var pendingBrightness: Float? = null
+
     data class Step(
         val label: String,
         var value: String? = null,
@@ -46,6 +53,11 @@ object Session {
         pendingCandidates = emptyList()
         pendingScores = emptyList()
         pendingBest = null
+        pendingExpected = null
+        pendingSibling = null
+        pendingDisplayType = null
+        pendingBlurScore = null
+        pendingBrightness = null
         results.clear()
         manual = false
     }
