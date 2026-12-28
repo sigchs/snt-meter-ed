@@ -725,6 +725,17 @@ object OcrEngine {
      * проверку не проходят. Резервы: инверсия (белые цифры на тёмном), бинаризация
      * (бледный LCD Энергомеры). Если ничего не нашлось — верхние две трети кадра.
      */
+    /**
+     * Автопоиск зоны показаний: кандидаты собираются со всех проходов (ML Kit по
+     * оригиналу, инверсии и бинаризации + семисегментный декодер), затем выбирается
+     * лучший. Приоритет «табло над этикеткой» теперь проверяется, а не угадывается:
+     * кроп каждого ML Kit-кандидата прогоняется через семисегментный декодер —
+     * настоящий ЖК-дисплей проходит проверку и получает большой бонус, напечатанная
+     * строка этикетки её не проходит. Строки-этикетки («ГОСТ 31819.21-2012»,
+     * «РОССИЯ», «230V 50Hz») и одиночные длинные числа (серийники, штрихкоды,
+     * номера на наклейках) из поиска исключены вовсе. Если ничего не нашлось —
+     * верхние две трети кадра.
+     */
     suspend fun detectZone(src: Bitmap): android.graphics.Rect? = withContext(Dispatchers.IO) {
         val base = if (max(src.width, src.height) > 1600) {
             val k = 1600f / max(src.width, src.height)
@@ -732,12 +743,37 @@ object OcrEngine {
                 src, (src.width * k).roundToInt(), (src.height * k).roundToInt(), true
             )
         } else src
-        detectZoneOn(base)
-            ?: detectZoneOn(invertedForZone(base))
-            ?: detectZoneOn(toBinary(base))
-            ?: sevenSegmentZone(base)
-            ?: sevenSegmentZone(toBinary(base))
-            ?: android.graphics.Rect(0, 0, base.width, (base.height * 0.66f).roundToInt())
+        val cands = mutableListOf<Pair<android.graphics.Rect, Int>>() // зона + вес ML-кластера
+        suspend fun addMl(bmp: Bitmap) {
+            detectZoneOn(bmp)?.let { cands.add(it) }
+        }
+        addMl(base)
+        addMl(invertedForZone(base))
+        addMl(toBinary(base))
+        sevenSegmentZone(base)?.let { cands.add(it to -1) }   // -1 = валидирован по построению
+        sevenSegmentZone(toBinary(base))?.let { cands.add(it to -1) }
+        if (cands.isEmpty()) {
+            android.graphics.Rect(0, 0, base.width, (base.height * 0.66f).roundToInt())
+        } else {
+            cands.maxByOrNull { (r, ml) ->
+                if (ml < 0) 100.0
+                else ml * 10.0 + segDigitsOf(base, r) * 10.0
+            }!!.first
+        }
+    }
+
+    /** Сколько сегментных цифр находит декодер в кропе зоны — подтверждение LCD. */
+    private fun segDigitsOf(src: Bitmap, r: android.graphics.Rect): Int {
+        return try {
+            val x = r.left.coerceIn(0, src.width - 2)
+            val y = r.top.coerceIn(0, src.height - 2)
+            val w = min(r.width(), src.width - x).coerceAtLeast(2)
+            val h = min(r.height(), src.height - y).coerceAtLeast(2)
+            val crop = Bitmap.createBitmap(src, x, y, w, h)
+            sevenSegmentReads(crop).sumOf { s -> s.count { it.isDigit() } }
+        } catch (e: Exception) {
+            0
+        }
     }
 
     private suspend fun detectZoneOn(src: Bitmap): android.graphics.Rect? = withContext(Dispatchers.IO) {
@@ -750,12 +786,14 @@ object OcrEngine {
                     val t = line.text
                     val bb = line.boundingBox ?: return@forEach
                     val d = digitsOf(t)
-                    // серийники и штрихкоды: одна слипшаяся группа из 7+ цифр — не показания
-                    if (Regex("\d{7,}").containsMatchIn(t)) return@forEach
                     // шум: слишком мелкий текст не участвует в поиске зоны
                     if (d.length < 3 || bb.height() < src.height * 0.015) return@forEach
                     // этикетка: много букв или служебное число (ГОСТ, серийник, год)
                     if (t.count { it.isLetter() } >= 3) return@forEach
+                    // серийник, штрихкод или номер на наклейке: 7+ цифр подряд.
+                    // Показания не длиннее 6 разрядов, а Т1 и Т2 на дисплее
+                    // всегда разделены пробелом, так что слипшееся длинное число — служебное
+                    if (t.windowed(7).any { w -> w.all { it.isDigit() } }) return@forEach
                     if (isLabelNumber(d)) return@forEach
                     lines.add(DigitLine(bb, d.length))
                 }
