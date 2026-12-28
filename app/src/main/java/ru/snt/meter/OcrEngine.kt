@@ -123,7 +123,6 @@ object OcrEngine {
         }
     }
 
-    /** ПАТЧ 11: не применять greenBgTrim, если фон тёплый (Меркурий 231 AT-01). */
     private fun isWarmBackground(src: Bitmap): Boolean {
         return try {
             val w = src.width; val h = src.height
@@ -281,7 +280,6 @@ object OcrEngine {
         )
     }
 
-    /** ПАТЧ 2: адаптивный клип + гамма при пересвете. */
     private fun toGrayscale(src: Bitmap, invert: Boolean): Bitmap {
         val out = Bitmap.createBitmap(src.width, src.height, Bitmap.Config.ARGB_8888)
         val pixels = IntArray(src.width * src.height)
@@ -351,7 +349,6 @@ object OcrEngine {
         return thr
     }
 
-    /** ПАТЧ 1: Otsu − 15, с поправкой на пересвет/тёмный. */
     private fun segmentThreshold(hist: IntArray, brightness: Float): Int {
         val total = hist.sum()
         if (total == 0) return 127
@@ -474,7 +471,6 @@ object OcrEngine {
                     if (ink[y * w + x]) colInk[x]++
                 }
             }
-            // ПАТЧ 4: colThr = h/10
             val colThr = max(1, h / 10)
             val runs = mutableListOf<SegRun>()
             var start = -1
@@ -511,7 +507,6 @@ object OcrEngine {
             }
             dbg.append("cells=${cells.size};")
             if (cells.isEmpty()) { dbg.append("fail=cells;"); lastSegDebug = dbg.toString(); return emptyList() }
-            // ПАТЧ 3: maxH по ячейкам с шириной < 0.4*w
             val widthFiltered = cells.filter { (it.x1 - it.x0) < w * 0.4 }
             val maxH = (widthFiltered.ifEmpty { cells }).maxOf { it.y1 - it.y0 }
             dbg.append("maxH=$maxH/h=$h;")
@@ -553,7 +548,6 @@ object OcrEngine {
                 }
                 if (ch < maxH * 0.55) continue
                 val cw = c.x1 - c.x0
-                // ПАТЧ 5: узкая «1» по ширине/высоте
                 if (cw < medW * 0.45 || ch.toFloat() / cw.coerceAtLeast(1) > 2.5f) {
                     sb.append('1')
                     digits++
@@ -573,7 +567,6 @@ object OcrEngine {
                     sb.append(SEG_MASKS[mask]!!)
                 } else {
                     val near = nearestMask(mask)
-                    // ПАТЧ 6: dist <= 3 для узких
                     val maxDist = if (cw < medW * 0.6) 3 else 2
                     if (near == null || near.second > maxDist) {
                         dbg.append("fail=mask;")
@@ -795,7 +788,6 @@ object OcrEngine {
             }
         }
 
-        // ПАТЧ 8: expected — подсказка (60), не ранг 1
         expected?.takeIf { isValidReading(it) }?.let { e ->
             if (!acc.containsKey(e) && acc.isNotEmpty()) acc[e] = 60.0
         }
@@ -854,7 +846,6 @@ object OcrEngine {
         if (cands.isEmpty()) {
             findSegmentBand(base) ?: android.graphics.Rect(0, 0, base.width, (base.height * 0.66f).roundToInt())
         } else {
-            // ПАТЧ 9: приоритет sevenSegmentZone (+200), штраф -250 за segDigits==0
             cands.maxByOrNull { (r, ml) ->
                 val digits = segDigitsOf(base, r)
                 val noisy = isLabelRect(base, r)
