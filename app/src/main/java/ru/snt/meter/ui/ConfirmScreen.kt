@@ -37,40 +37,45 @@ fun ConfirmScreen(step: Int, onDone: (String, String) -> Unit, onCancel: () -> U
         Session.results.getOrNull(0)?.value?.filter { it.isDigit() }?.ifEmpty { null }
     } else null
 
-    // контекстное ранжирование (сумма Т1+Т2, разрядность соседа)...
+    // ПАТЧ H: фиксируем контекст шага в Session — уйдёт в OcrLog.append при сохранении
+    LaunchedEffect(step, expected, sibling) {
+        Session.pendingExpected = expected
+        Session.pendingSibling = sibling
+    }
+
+    // ПАТЧ G: фантомы отфильтрованы в Learner, но и здесь подстрахуемся
     val baseRanked = ru.snt.meter.OcrEngine.rankedFor(Session.pendingCandidates, expected, sibling)
-    // ...поверх него — обучение: частые подтверждённые значения вверх,
-    // значения ниже последнего показания участка — вниз
     val ranked = ru.snt.meter.Learner.rankFor(
         context, Session.plot, label, baseRanked, expected, sibling
     )
 
-    // ПАТЧ 4 (этап 1): пин ожидания поверх Learner. Раньше Learner пересортировывал
-    // список после rankedFor и частое подтверждённое значение могло перепрыгнуть
-    // ожидание «Сумма = Т1 + Т2» — правило «ожидание первым» молча ломалось.
-    // Теперь точное ожидание гарантированно возвращается на первое место.
+    // ПАТЧ 4 (этап 1): пин ожидания поверх Learner, теперь с допуском ±10
     val exp = expected?.toLongOrNull()
     val finalRanked = if (exp != null) {
-        val exact = ranked.firstOrNull { it.toLongOrNull() == exp }
+        val exact = ranked.firstOrNull { v ->
+            v.toLongOrNull()?.let { kotlin.math.abs(it - exp) <= 10 } == true
+        }
         if (exact != null) listOf(exact) + ranked.filterNot { it == exact } else ranked
     } else ranked
 
+    // ПАТЧ D: не автоподставляем фантом в поле ввода
+    val autoFill = finalRanked.firstOrNull()?.takeIf { v ->
+        v.toLongOrNull()?.let { it in 1..ru.snt.meter.OcrEngine.MAX_READING } == true &&
+            !ru.snt.meter.OcrEngine.isPhantomValue(v)
+    }
     var value by remember(finalRanked) {
-        mutableStateOf(finalRanked.firstOrNull() ?: Session.pendingBest ?: "")
+        mutableStateOf(
+            autoFill
+                ?: Session.pendingBest?.takeIf { !ru.snt.meter.OcrEngine.isPhantomValue(it) }
+                ?: ""
+        )
     }
 
-    // ПАТЧ 5 (этап 1): происхождение значения — выбран из вариантов или набран вручную.
-    // Вручную набранное надёжнее: Learner учитывает источник (вес 2 против 1),
-    // и только ручной ввод сдвигает порог «последнего показания».
     var selectedFromList by remember { mutableStateOf(false) }
 
-    // допустимы только целые числа от 1 до 999999
     val validReading = value.isNotEmpty() &&
             (value.toLongOrNull() ?: 0L) in 1L..ru.snt.meter.OcrEngine.MAX_READING
 
-    // ==== Палитра поля ввода ====
-    // Фон поля — глубокий тёмно-фиолетовый, темнее карточек вариантов
-    // (primaryContainer), чтобы поле не сливалось с ними.
     val fieldBg = Color(0xFF1E1930)
     val fieldText = Color(0xFFF5F2FB)
     val fieldAccent = Color(0xFFB39DDB)
@@ -102,6 +107,7 @@ fun ConfirmScreen(step: Int, onDone: (String, String) -> Unit, onCancel: () -> U
                 Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     pair.forEach { c ->
                         val isBest = cardIndex == 0
+                        val phantom = ru.snt.meter.OcrEngine.isPhantomValue(c)
                         Card(
                             onClick = {
                                 selectedFromList = true
@@ -109,16 +115,23 @@ fun ConfirmScreen(step: Int, onDone: (String, String) -> Unit, onCancel: () -> U
                             },
                             shape = RoundedCornerShape(16.dp),
                             colors = CardDefaults.cardColors(
-                                containerColor = if (isBest) MaterialTheme.colorScheme.primaryContainer
-                                                 else MaterialTheme.colorScheme.surfaceVariant
+                                containerColor = when {
+                                    isBest && !phantom -> MaterialTheme.colorScheme.primaryContainer
+                                    phantom -> MaterialTheme.colorScheme.surfaceVariant
+                                    else -> MaterialTheme.colorScheme.surfaceVariant
+                                }
                             ),
                             modifier = Modifier.weight(1f)
                         ) {
                             Column(modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp)) {
                                 Text(
-                                    if (isBest) "Лучший вариант" else "Вариант " + (cardIndex + 1),
+                                    when {
+                                        isBest && !phantom -> "Лучший вариант"
+                                        phantom -> "Похоже на шильдик"
+                                        else -> "Вариант " + (cardIndex + 1)
+                                    },
                                     style = MaterialTheme.typography.labelSmall,
-                                    color = if (isBest) MaterialTheme.colorScheme.primary
+                                    color = if (isBest && !phantom) MaterialTheme.colorScheme.primary
                                             else MaterialTheme.colorScheme.outline
                                 )
                                 Text(
@@ -189,9 +202,6 @@ fun ConfirmScreen(step: Int, onDone: (String, String) -> Unit, onCancel: () -> U
 
         val expVal = expected?.toLongOrNull()
         val entered = value.toLongOrNull()
-        // ПАТЧ 7 (этап 1): расхождение на единицы — почти всегда отброшенные дробные
-        // части Т1/Т2, максимум пара единиц. Раньше допуск exp/1000 при 5-значных
-        // суммах разрешал расхождение в сотни единиц — слишком щедро. Фиксируем 10.
         val mismatchTol = 10L
         if (expVal != null && entered != null &&
             kotlin.math.abs(entered - expVal) > mismatchTol
