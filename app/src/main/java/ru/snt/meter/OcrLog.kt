@@ -10,8 +10,10 @@ import kotlin.math.roundToInt
 
 /**
  * Журнал распознавания (этап 0): кандидаты со score, кроп, финальный выбор
- * пользователя и его источник. Кропы — в filesDir/ocr_dataset/, вне months/,
- * поэтому Repo.cleanup их не удаляет. Файл готовой разметки для дообучения.
+ * пользователя и его источник.
+ * ПАТЧ H: добавлены необязательные поля displayType, expected, sibling,
+ * blurScore, brightness. Старые поля и формат строки сохранены — парсер,
+ * который их не знает, просто игнорирует новые ключи.
  */
 object OcrLog {
     private const val MAX_CROP_SIDE = 160
@@ -24,7 +26,13 @@ object OcrLog {
         candidates: List<String>,
         scores: List<Double>,
         chosen: String?,
-        origin: String?
+        origin: String?,
+        // ПАТЧ H: новые необязательные поля
+        displayType: String? = null,
+        expected: String? = null,
+        sibling: String? = null,
+        blurScore: Float? = null,
+        brightness: Float? = null
     ) {
         runCatching {
             val dir = File(c.filesDir, "ocr_dataset").apply { mkdirs() }
@@ -53,16 +61,16 @@ object OcrLog {
                 o.put("chosen", chosen)
                 o.put("origin", origin ?: "?")
             }
+            // ПАТЧ H: новые поля (пишутся, только если переданы)
+            if (displayType != null) o.put("displayType", displayType)
+            if (expected != null) o.put("expected", expected)
+            if (sibling != null) o.put("sibling", sibling)
+            if (blurScore != null) o.put("blurScore", blurScore.toDouble())
+            if (brightness != null) o.put("brightness", brightness.toDouble())
             File(dir, "log.jsonl").appendText(o.toString() + "\n")
         }
     }
 
-    /**
-     * Собирает files/ocr_dataset (log.jsonl и кропы) в zip и сохраняет
-     * в «Загрузки» телефона. На Android 10+ — через MediaStore (без разрешений),
-     * на более старых — в общую папку Downloads.
-     * Возвращает путь для тоста или null, если лог пуст.
-     */
     fun export(c: Context): String? {
         val dir = File(c.filesDir, "ocr_dataset")
         val log = File(dir, "log.jsonl")
