@@ -3,11 +3,6 @@ package ru.snt.meter
 import android.content.Context
 import org.json.JSONObject
 
-/**
- * Память обучения распознавания.
- * ПАТЧ G: фантомы не пишутся в частоты и не поднимаются в ранжировании;
- * ожидание (Сумма = Т1+Т2) с допуском ±10 применяется последним шагом.
- */
 object Learner {
 
     private const val PREFS = "snt_learner"
@@ -47,7 +42,6 @@ object Learner {
 
     fun record(c: Context, plot: Int, label: String, value: String, origin: String = "TYPED") {
         if (value.isEmpty()) return
-        // ПАТЧ G: фантомы не запоминаем
         if (OcrEngine.isPhantomValue(value)) return
         val k = key(plot, label)
         val inner = freqOf(c, k).toMutableMap()
@@ -80,11 +74,6 @@ object Learner {
         if (cur == null || v >= cur) prefs(c).edit().putString(sk, v.toString()).apply()
     }
 
-    /**
-     * Переранжирование поверх контекстного (OcrEngine.rankedFor):
-     * ПАТЧ G: фантомы отфильтровываются; значения меньше последнего показания — в конец;
-     * ожидание (Сумма = Т1+Т2) с допуском ±10 поднимается последним шагом.
-     */
     fun rankFor(
         c: Context,
         plot: Int,
@@ -97,7 +86,6 @@ object Learner {
         val freq = freqOf(c, key(plot, label))
         val last = prefs(c).getString("last_" + key(plot, label), null)?.toLongOrNull()
 
-        // ПАТЧ G: фантомы уходят вниз (если есть не-фантомы)
         val nonPhantom = candidates.filter { !OcrEngine.isPhantomValue(it) }
         val pool = nonPhantom.ifEmpty { candidates }
 
@@ -108,7 +96,6 @@ object Learner {
             if (ok.isNotEmpty()) ok + bad else scored
         } else scored
 
-        // ПАТЧ G: ожидание с допуском ±10 — в начало
         val exp = expected?.toLongOrNull()
         if (exp != null && withMonotonic.isNotEmpty()) {
             val near = withMonotonic.firstOrNull { v ->
