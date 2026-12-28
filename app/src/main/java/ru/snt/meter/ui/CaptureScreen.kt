@@ -20,6 +20,7 @@ import ru.snt.meter.Session
 fun CaptureScreen(
     step: Int,
     onPhoto: (Int, File, Boolean) -> Unit,
+    onBatch: (List<File>) -> Unit,
     onStartCamera: (Int) -> Unit,
     onJump: (Int) -> Unit,
     onSave: () -> Unit,
@@ -32,12 +33,12 @@ fun CaptureScreen(
     val total = labels.size
     val idx = step.coerceIn(0, total - 1)
 
-    // выбор, к какому шагу относится фото из галереи (двухтарифный, ручной режим)
     var askAssign by remember { mutableStateOf(false) }
     var assignFile by remember { mutableStateOf<File?>(null) }
 
     fun anyPhoto(): Boolean = Session.results.any { it.photoFile != null }
 
+    // Одно фото (однотарифный / ручной режим)
     val galleryLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.PickVisualMedia()
     ) { uri: Uri? ->
@@ -55,6 +56,19 @@ fun CaptureScreen(
         }
     }
 
+    // Мультивыбор (двухтарифный, не ручной): 2–3 фото → BatchScreen
+    val multiLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.PickMultipleVisualMedia(3)
+    ) { uris: List<Uri> ->
+        if (uris.isEmpty()) return@rememberLauncherForActivityResult
+        val files = uris.mapNotNull { ImageUtils.copyUriToCache(context, it) }
+        if (files.isEmpty()) {
+            Toast.makeText(context, "Не удалось открыть фото", Toast.LENGTH_SHORT).show()
+            return@rememberLauncherForActivityResult
+        }
+        onBatch(files)
+    }
+
     Column(
         modifier = Modifier.fillMaxSize().padding(16.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp)
@@ -63,7 +77,6 @@ fun CaptureScreen(
         Text("Шаг ${idx + 1} из $total: ${labels[idx]}", style = MaterialTheme.typography.titleMedium)
 
         if (manual) {
-            // статус шагов в ручном режиме: тап по строке — переход к этому шагу
             Session.results.forEachIndexed { i, s ->
                 val photoTxt = if (s.photoFile != null) "фото ✓" else "фото не приложено"
                 Text(
@@ -83,15 +96,21 @@ fun CaptureScreen(
         }
         OutlinedButton(
             onClick = {
-                galleryLauncher.launch(
-                    PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
-                )
+                if (two && !manual) {
+                    // двухтарифный, галерея — мультивыбор (составное фото)
+                    multiLauncher.launch(
+                        PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
+                    )
+                } else {
+                    galleryLauncher.launch(
+                        PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
+                    )
+                }
             },
             modifier = Modifier.fillMaxWidth()
-        ) { Text("Выбрать из галереи") }
+        ) { Text(if (two && !manual) "Выбрать фото из галереи (2–3 шт.)" else "Выбрать из галереи") }
 
         if (manual) {
-            // фото в ручном режиме необязательны: можно пропустить шаг или сохранить сразу
             if (idx < total - 1) {
                 OutlinedButton(
                     onClick = { onJump(idx + 1) },
