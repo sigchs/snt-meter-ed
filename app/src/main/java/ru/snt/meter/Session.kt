@@ -7,7 +7,7 @@ object Session {
     var tariff: Int = 1
     var manual: Boolean = false
     var autoPick: Boolean = false
-    var branch: Int = 1 // 1 = камера, 2 = галерея
+    var branch: Int = 1
 
     var pendingSourceFile: File? = null
     var pendingCropBitmap: android.graphics.Bitmap? = null
