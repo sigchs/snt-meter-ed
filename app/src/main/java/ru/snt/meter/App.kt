@@ -184,6 +184,23 @@ private fun AppBody() {
         }
     }
 
+    /** Сохранение с проверкой суммы: и из finishStep, и с кнопки "Сохранить". */
+    fun trySave() {
+        val steps = Session.results
+        if (Session.tariff == 2) {
+            val calc = digitsLong(steps.getOrNull(0)?.value)
+                ?.let { a -> digitsLong(steps.getOrNull(1)?.value)?.let { a + it } }
+            val got = digitsLong(steps.getOrNull(2)?.value)
+            if (calc != null && got != null && calc != got) {
+                sumDiff = calc to got
+                return
+            }
+        }
+        saveReading(context)
+        goHome()
+        push(Screen.Saved)
+    }
+
     // системная кнопка "Назад"
     var exitAsk by remember { mutableStateOf(false) }
     BackHandler(enabled = true) {
@@ -289,7 +306,7 @@ private fun AppBody() {
                     backStack = backStack.dropLast(1) + Screen.Capture(st)
                 }
             },
-            onSave = { saveReading(context); goHome(); push(Screen.Saved) },
+            onSave = { trySave() },
             onCancel = { Session.reset(); goHome() }
         )
 
@@ -306,7 +323,7 @@ private fun AppBody() {
                     pop()
                 }
             } else {
-                // авто-зону ищет сам CropScreen (единственный источник правды)
+                // зона считается внутри CropScreen (Dispatchers.IO) и приходит уже в долях снимка
                 CropScreen(
                     photoFile = src,
                     autoZone = null,
