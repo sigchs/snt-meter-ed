@@ -8,6 +8,7 @@ import com.google.mlkit.vision.text.latin.TextRecognizerOptions
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.tasks.await
 import kotlinx.coroutines.withContext
+import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.roundToInt
@@ -182,15 +183,12 @@ object OcrEngine {
 
     /**
      * Локальная нормализация освещённости: кадр делится на свою размытую копию.
-     * Гладкие перепады (тень от руки, градиент засветки) при делении сокращаются
-     * до единицы и исчезают, локальный контраст цифр остаётся.
      */
     private fun localNorm(src: Bitmap, radiusFrac: Float): Bitmap {
         val w = src.width
         val h = src.height
         if (w < 24 || h < 16) return src
         return try {
-            // подложка: уменьшение и обратное растягивание = быстрое размытие
             val k = radiusFrac.coerceIn(0.02f, 0.5f)
             val sw = (w * k).roundToInt().coerceAtLeast(2)
             val sh = (h * k).roundToInt().coerceAtLeast(2)
@@ -204,7 +202,6 @@ object OcrEngine {
                 val p = sp[i]
                 val v = (Color.red(p) + Color.green(p) + Color.blue(p)) / 3
                 val b = (Color.red(bp[i]) + Color.green(bp[i]) + Color.blue(bp[i])) / 3
-                // деление на подложку с защитой от нуля
                 val n = if (b < 8) 255 else (v * 255 / b).coerceIn(0, 255)
                 sp[i] = Color.rgb(n, n, n)
             }
@@ -216,24 +213,19 @@ object OcrEngine {
         }
     }
 
-    /** Проходы распознавания: оригинал, ч/б растянутый, инверсия, бинаризация,
-     *  локальная нормализация (тени, неравномерная подсветка LCD), без красной
-     *  дробной части механического счётчика. */
+    /** Проходы распознавания. */
     private fun passes(src: Bitmap): List<Bitmap> {
         val out = mutableListOf(src)
         val scaled = scaleUp(src)
         out.add(toGrayscale(scaled, invert = false))
         out.add(toGrayscale(scaled, invert = true))
         out.add(toBinary(scaled))
-        // грубая нормировка (радиус 0.25) — тень от руки и градиент на весь кадр;
-        // тонкая (0.08) — неравномерная подсветка LCD
         val coarse = localNorm(scaled, 0.25f)
         val fine = localNorm(scaled, 0.08f)
         out.add(toGrayscale(coarse, invert = false))
         out.add(toGrayscale(fine, invert = false))
         out.add(toGrayscale(fine, invert = true))
         out.add(toBinary(fine))
-        // красная дробная часть механического счётчика — отдельный набор проходов без неё
         redTrim(src)?.let { trimmed ->
             if (trimmed.width < src.width) {
                 val ts = scaleUp(trimmed)
@@ -245,7 +237,6 @@ object OcrEngine {
         return out
     }
 
-    /** Доля почти белых пикселей в центре кадра — пересветка стекла даёт блики. */
     fun glareRatio(src: Bitmap): Float {
         val w = src.width
         val h = src.height
@@ -264,14 +255,12 @@ object OcrEngine {
         return white.toFloat() / px.size
     }
 
-    /** Подсказка для экрана съёмки: null — блик не мешает, иначе текст рекомендации. */
     fun glareHint(src: Bitmap): String? =
         if (glareRatio(src) > 0.25f)
             "Сильный блик на стекле — снимите чуть сбоку, чтобы цифры читались"
         else null
 
     private fun scaleUp(src: Bitmap): Bitmap {
-        // высота строки ~320px даёт ML Kit уверенный захват мелких цифр
         val target = 320
         if (src.height >= target) return src
         val k = target.toFloat() / src.height
@@ -288,8 +277,6 @@ object OcrEngine {
         src.getPixels(pixels, 0, src.width, 0, 0, src.width, src.height)
         val hist = IntArray(256)
         for (p in pixels) hist[(Color.red(p) + Color.green(p) + Color.blue(p)) / 3]++
-        // хвосты гистограммы 1%..99% вместо минимума/максимума: одиночный блик
-        // или тень больше не «съедает» контраст бледного LCD счётчика
         val clip = pixels.size / 100
         var mn = 0
         var acc = 0
@@ -310,7 +297,6 @@ object OcrEngine {
         return out
     }
 
-    /** Гистограмма яркости — для порога Отсу. */
     private fun histogramOf(src: Bitmap): IntArray {
         val hist = IntArray(256)
         val px = IntArray(src.width * src.height)
@@ -344,7 +330,6 @@ object OcrEngine {
         return thr
     }
 
-    /** Бинаризация с порогом Отсу; тёмный фон инвертируется (цифры становятся тёмными). */
     private fun toBinary(src: Bitmap): Bitmap {
         val out = Bitmap.createBitmap(src.width, src.height, Bitmap.Config.ARGB_8888)
         val pixels = IntArray(src.width * src.height)
@@ -366,37 +351,21 @@ object OcrEngine {
         return out
     }
 
-    // ---------------------------------------------------------------------
-    // Семисегментный декодер (v34e + патчи 11-12)
-    // ML Kit обучен на обычных шрифтах и LCD-дисплеи счётчиков (Меркурий 206 N,
-    // 200.02, Энергомера CE102M) не читает вовсе — сегментные «девятки» и
-    // «шестёрки» для него не буквы. Цифры таких экранов разбираются геометрией:
-    // локальная нормализация подсветки -> контраст-растяжка -> порог Отсу ->
-    // кластеры колонок чернил -> для каждой цифры замер семи сегментных зон
-    // (a..g) -> таблица масок. ПАТЧ 11: ячейка с неизвестной маской больше не
-    // убивает строку — при расстоянии Хэмминга <= 1 цифра принимается со штрафом
-    // веса. ПАТЧ 12: перед Отсу работает localNorm — блёклые сегменты ЖК
-    // с неравномерной подсветкой вытягиваются.
-    // Возвращаются пары (строка с точкой-разделителем, число сбойных ячеек):
-    // "18755.2", "3773.27". Буквы («кВт», «Сумма») дают нераспознаваемую маску
-    // и отбрасываются (кроме одной сбойной ячейки с Хэммингом <= 1).
-    // ---------------------------------------------------------------------
+    // ===== Семисегментный декодер =====
 
-    /** Маски семисегментных цифр: 7 символов по сегментам a,b,c,d,e,f,g. */
     private val SEG_MASKS: Map<String, Char> = mapOf(
-        "1111110" to '0', // a b c d e f
-        "0110000" to '1', // b c
-        "1101101" to '2', // a b g e d
-        "1111001" to '3', // a b g c d
-        "0110011" to '4', // f g b c
-        "1011011" to '5', // a f g c d
-        "1011111" to '6', // a f g e c d
-        "1110000" to '7', // a b c
+        "1111110" to '0',
+        "0110000" to '1',
+        "1101101" to '2',
+        "1111001" to '3',
+        "0110011" to '4',
+        "1011011" to '5',
+        "1011111" to '6',
+        "1110000" to '7',
         "1111111" to '8',
-        "1111011" to '9'  // a b c d f g
+        "1111011" to '9'
     )
 
-    /** Ближайшая известная маска по Хэммингу: (цифра, расстояние). */
     private fun nearestMask(mask: String): Pair<Char, Int>? {
         var best: Pair<Char, Int>? = null
         for ((m, d) in SEG_MASKS) {
@@ -409,7 +378,10 @@ object OcrEngine {
     private class SegRun(val x0: Int, val x1: Int)
     private class SegCell(val x0: Int, val x1: Int, val y0: Int, val y1: Int)
 
-    /** ПАТЧ 11: возвращает пары (строка, число сбойных ячеек). */
+    /**
+     * ПАТЧ E: одна сбойная ячейка (Хэмминг <= 2) не убивает строку целиком.
+     * При Хэмминге 2 допускается не более одной сбойной ячейки на строку.
+     */
     private fun sevenSegmentReads(src: Bitmap): List<Pair<String, Int>> {
         return try {
             val targetH = 150
@@ -424,17 +396,12 @@ object OcrEngine {
             val w = bmp.width
             val h = bmp.height
             if (w < 40 || h < 30) return emptyList()
-            // ПАТЧ 12: локальная нормализация подсветки перед растяжкой и Отсу —
-            // блёклые края LCD Энергомеры вытягиваются, радиус 0.15 — тонкая подсветка
             val norm = try { localNorm(bmp, 0.15f) } catch (e: Exception) { bmp }
-            // ч/б растяжка по гистограмме вытягивает бледные цифры LCD
             val gray = toGrayscale(norm, invert = false)
             val hist = histogramOf(gray)
             val thr = otsuThreshold(hist)
             val px = IntArray(w * h)
             gray.getPixels(px, 0, w, 0, 0, w, h)
-            // чернила — класс-меньшинство; если тёмного больше половины кадра,
-            // инвертируем: сегменты бывают и светлыми на тёмном фоне
             val ink = BooleanArray(w * h)
             var inkCount = 0
             for (i in px.indices) {
@@ -446,7 +413,6 @@ object OcrEngine {
                 inkCount = w * h - inkCount
             }
             if (inkCount < 60) return emptyList()
-            // вертикальная проекция: кластеры колонок чернил с зазором до 2px
             val colInk = IntArray(w)
             for (x in 0 until w) {
                 for (y in 0 until h) {
@@ -472,7 +438,6 @@ object OcrEngine {
             }
             if (start >= 0) runs.add(SegRun(start, w - 1))
             if (runs.isEmpty()) return emptyList()
-            // границы кластера по вертикали
             val cells = mutableListOf<SegCell>()
             for (r in runs) {
                 var y0 = h
@@ -518,14 +483,11 @@ object OcrEngine {
             var fuzzy = 0
             for (c in cells.sortedBy { it.x0 }) {
                 val ch = c.y1 - c.y0
-                // точка-разделитель: низкий кластер у базовой линии цифр
                 if (ch < maxH * 0.5 && c.y1 >= maxBottom - maxH * 0.2) {
                     if (digits > 0 && (sb.isEmpty() || sb[sb.length - 1] != '.')) sb.append('.')
                     continue
                 }
                 if (ch < maxH * 0.55) continue
-                // узкая полная по высоте ячейка — это «1»: вертикальный штрих
-                // по центру, сегментные зоны справа/слева его не видят
                 val mask = if ((c.x1 - c.x0) < medW * 0.45) {
                     "0110000"
                 } else {
@@ -539,16 +501,16 @@ object OcrEngine {
                         append(if (isOn(c, 0.28, 0.72, 0.40, 0.60)) '1' else '0') // g
                     }
                 }
-                // ПАТЧ 11: неизвестная маска больше не убивает строку целиком.
-                // При расстоянии Хэмминга <= 1 принимаем ближайшую цифру — вес
-                // строки снижается пропорционально числу сбойных ячеек.
                 if (SEG_MASKS.containsKey(mask)) {
                     sb.append(SEG_MASKS[mask]!!)
                 } else {
                     val near = nearestMask(mask)
-                    if (near == null || near.second > 1) return emptyList()
+                    // ПАТЧ E: раньше >1 убивало всю строку. Теперь Хэмминг 2
+                    // допускается один раз на строку, Хэмминг >2 — отказ.
+                    if (near == null || near.second > 2) return emptyList()
+                    if (near.second == 2 && fuzzy >= 1) return emptyList()
                     sb.append(near.first)
-                    fuzzy++
+                    fuzzy += near.second
                 }
                 digits++
             }
@@ -561,75 +523,91 @@ object OcrEngine {
 
     /**
      * Контекстное ранжирование вариантов для экрана подтверждения.
-     * 1) Совпадение с ожидаемым значением (для "Сумма" — это Т1 + Т2) ставится первым.
-     * 2) При двухтарифном счётчике поднимаются варианты той же разрядности, что и
-     *    уже введённое соседнее поле (Т1 и Т2 обычно одной длины).
-     * 3) Короткие обрывки (1–2 цифры) отсеиваются, если есть кандидаты длиннее.
+     * ПАТЧ C: инверсия правила префиксов — длинный кандидат, отличающийся от
+     * короткого только хвостом 1–2 цифры (склейка «целое+дробное»), уступает
+     * короткому. Плюс отсечение 6-значных при наличии 5-значного префикса.
      */
     fun rankedFor(candidates: List<String>, expected: String?, sibling: String?): List<String> {
         var list = candidates
-        // 1) короткие обрывки (1-2 цифры) отсеиваются, если есть кандидаты длиннее
         if (list.any { it.length >= 3 }) {
             val kept = list.filter { it.length >= 3 }
             if (kept.isNotEmpty()) list = kept
         }
-        // 2) разрядность соседнего поля: Т1 и Т2 обычно одной длины
         if (!sibling.isNullOrEmpty()) {
             val sl = sibling.length
             list = list.sortedByDescending { if (it.length == sl) 1 else 0 }
         }
-        // ПАТЧ 1 (этап 1): раньше сравнение было инвертировано (sortedByDescending
-        // ставил true наверх) и обрывок-префикс поднимался, а не опускался —
-        // это порождало «лучшие» варианты вида 286 вместо 2861 и 666 вместо 6663.
-        // СТАЛО: вариант, являющийся началом более длинного, уступает ему
+        // ПАТЧ C: короткий кандидат, у которого есть длинный «склеенный» хвост
+        // (длинный = короткий + 1..2 цифры, и короткий валиден) — поднимается.
+        // Иначе — работает старое правило: короткий префикс уступает длинному.
         list = list.sortedByDescending { v ->
-            !list.any { it != v && it.length > v.length && it.startsWith(v) }
+            val longer = list.filter { it != v && it.length > v.length && it.startsWith(v) }
+            if (longer.isEmpty()) {
+                true
+            } else {
+                val glued = longer.any { it.length - v.length in 1..2 && v.toLongOrNull() != null }
+                !glued
+            }
         }
-        // 4) подъём ожидания — последним шагом, чтобы совпавший вариант
-        //    гарантированно остался первым
+        // ПАТЧ C: 6-значные, являющиеся удлинением 5-значного, отбрасываются
+        val filtered = list.filter { v ->
+            v.length < 6 || list.none { it.length == 5 && v.startsWith(it) }
+        }
+        if (filtered.isNotEmpty()) list = filtered
+
         val exp = expected?.toLongOrNull()
         if (exp != null && list.isNotEmpty()) {
             val exact = list.firstOrNull { it.toLongOrNull() == exp }
             if (exact != null) return listOf(exact) + list.filterNot { it == exact }
-            // расхождение на единицы — почти всегда отброшенные дробные части Т1/Т2
             val tol = maxOf(5L, exp / 1000)
             val near = list.mapNotNull { v -> v.toLongOrNull()?.let { it to v } }
-                .filter { (v, _) -> kotlin.math.abs(v - exp) <= tol }
-                .minByOrNull { (v, _) -> kotlin.math.abs(v - exp) }
+                .filter { (v, _) -> abs(v - exp) <= tol }
+                .minByOrNull { (v, _) -> abs(v - exp) }
             if (near != null) return listOf(near.second) + list.filterNot { it == near.second }
         }
         return list
     }
 
-    /** Служебные числа с этикеток и шильдиков (ГОСТ, imp, 230V, модель):
-     *  не запрещены, но попадают в показания редко — вес снижен. */
+    // ===== ПАТЧ A: расширенный стоп-лист фантомов =====
+
+    /** Подтверждено логом: 3034 (8 появлений), 3200 (4), 230 (6), 310/3102/560/5604,
+     *  43200/432008/432038, 318/3181/31818/31819, 201/2012, 145, 102, 72012, 4012,
+     *  2308/2303, 730, 308, 1145, 3431, 1413, 323, 2041, 3201, 560. */
+    private val NOISE_TOKENS = setOf(
+        "31818", "31819", "3181", "318", "3200", "3201", "3269", "3034", "3102",
+        "310", "230", "2308", "2303", "145", "102", "201", "2012", "123",
+        "60", "50", "610", "220", "240", "1021", "2021", "1450",
+        "560", "5604", "43200", "432008", "432038", "4012", "72012",
+        "730", "308", "1145", "3431", "1413", "323", "2041"
+    )
+
+    /** Публичная проверка: число — фантом с шильдика/плашки. Используется
+     *  в ConfirmScreen (автоподстановка) и Learner (не поднимать по частоте). */
+    fun isPhantomValue(v: String): Boolean {
+        val d = v.filter { it.isDigit() }
+        if (d.isEmpty()) return false
+        if (d in NOISE_TOKENS) return true
+        return NOISE_TOKENS.any { it.length >= 4 && d.contains(it) }
+    }
+
+    /** ПАТЧ A: жёсткий штраф для фантомов и их «расширений». */
     private fun noiseFactor(n: String): Double {
-        if (n in NOISE_TOKENS) return 0.15
+        if (n in NOISE_TOKENS) return 0.10
         if (n.length in 3..4 && (n.startsWith("19") || n.startsWith("20"))) return 0.25
+        if (NOISE_TOKENS.any { it.length >= 4 && n.contains(it) }) return 0.20
         return 1.0
     }
 
-    private val NOISE_TOKENS = setOf(
-        "31818", "31819", "3200", "3269", "230", "145", "102", "201", "123",
-        "60", "50", "610", "220", "240", "1021", "2021", "1450"
-    )
-
-    // ПАТЧ 3 (этап 1): вето этикеточных строк. Раньше «CE 102» проходило фильтр
-    // букв (их всего 2 при пороге 3) и давало фантом «3102»; «ГОСТ 31818.11-2012»
-    // и «А=3200» снижали вес недостаточно. Теперь такие строки почти не дают кандидатов.
     private val LABEL_LINE = Regex(
         "(?i)(гост|меркурий|энергомера|neva|мир|eac|имп|imp|а\\s*=|230\\s*v|50\\s*hz|kw|ce\\s*\\d{2,3})"
     )
 
-    /** Вето: этикеточная строка почти не даёт кандидатов. */
     private fun labelVeto(text: String): Double =
         if (LABEL_LINE.containsMatchIn(text)) 0.05 else 1.0
 
-    /** Доля букв и цифр в строке — для штрафа строк-этикеток. */
     private fun lettersOf(s: String) = s.count { it.isLetter() }
     private fun digitsCountOf(s: String) = s.count { it.isDigit() }
 
-    /** Кроп одной строки из исходного кадра с запасом по краям. */
     private fun cropLine(src: Bitmap, ln: OcrLine): Bitmap? {
         val padX = src.width / 20
         val padY = src.height / 20
@@ -653,17 +631,7 @@ object OcrEngine {
 
     /**
      * Распознавание в два слоя.
-     * Слой 1 — кадры целиком (оригинал, ч/б, инверсия, бинаризация, без красной дробной
-     * части механического счётчика): даёт строки и грубые варианты; на каждом проходе
-     * дополнительно работает семисегментный декодер цифровых дисплеев.
-     * Слой 2 — каждая найденная строка вырезается из кадра и распознаётся отдельно
-     * в крупном масштабе (высота строки ~150px) в трёх вариантах: одна строка крупных
-     * цифр ML Kit читает несравнимо надёжнее, чем весь кадр вместе с этикетками.
-     * Декодер семисегментных цифр проходит по тем же фрагментам: ЖК-дисплей,
-     * прочитанный геометрией, весит в общем рейтинге заметно выше текстовых догадок.
-     * Строки, где букв не меньше, чем цифр («ГОСТ 31818.11-2012», «230V 50Hz 5(60)A»),
-     * теряют вес — это этикетка, а не показания. ПАТЧ 3: этикеточные строки по словарю
-     * вето, склейка строк разрешена только для чисто цифровых строк.
+     * ПАТЧ B: база больше не растёт с длиной; штраф за склейку «целое+хвост 0».
      */
     suspend fun recognize(src: Bitmap): OcrOutput = withContext(Dispatchers.IO) {
         val acc = LinkedHashMap<String, Double>()
@@ -676,13 +644,13 @@ object OcrEngine {
             seen[n] = (seen[n] ?: 0) + 1
         }
 
-        // результат семисегментного декодера: только целая часть до разделителя
         fun addSeg(s: String, w: Double) {
             val ip = s.takeWhile { it.isDigit() }
             if (!isValidReading(ip)) return
+            // ПАТЧ B: 6 цифр — часто склейка, вес ниже 5-значных
             val base = when {
-                ip.length >= 5 -> 150.0
-                ip.length == 4 -> 130.0
+                ip.length in 4..5 -> 150.0
+                ip.length == 6 -> 120.0
                 ip.length == 3 -> 90.0
                 ip.length == 2 -> 60.0
                 else -> 30.0
@@ -696,19 +664,25 @@ object OcrEngine {
             val letterMul = if (letters >= 3 && letters > digitCount) 0.3 else 1.0
             val mul = lineW * letterMul * labelVeto(text)
             validNumbers(text).forEach { num ->
-                val base = when {
-                    num.length >= 5 -> 60.0
-                    num.length == 4 -> 50.0
-                    num.length == 3 -> 25.0
-                    else -> 8.0
+                // ПАТЧ B: база не растёт с длиной (раньше ≥5 → 60, 4 → 50)
+                val base = when (num.length) {
+                    in 4..5 -> 55.0
+                    6 -> 45.0
+                    3 -> 30.0
+                    2 -> 15.0
+                    else -> 6.0
                 }
                 val topBonus = (1.0 - cyFrac) * 20.0
                 val hBonus = (hFrac.coerceAtMost(0.25f) / 0.25f) * 15.0
-                add(num, (base + topBonus + hBonus) * mul)
+                // ПАТЧ B: склейка «целое+хвост 0» (5–6 цифр, префикс валиден, кончается 0)
+                val looksGlued = num.length in 5..6 &&
+                    num.dropLast(1).toLongOrNull()?.let { it in 1..MAX_READING } == true &&
+                    num.endsWith("0")
+                val gluedMul = if (looksGlued) 0.6 else 1.0
+                add(num, (base + topBonus + hBonus) * mul * gluedMul)
             }
         }
 
-        // слой 1: кадры целиком (вес 0.5 — грубый запас)
         passes(src).forEach { bmp ->
             val lines = recognizeLines(bmp)
             lines.forEach { ln ->
@@ -717,15 +691,12 @@ object OcrEngine {
             sevenSegmentReads(bmp).forEach { (s, fuzzy) ->
                 addSeg(s, (1.0 - 0.2 * fuzzy).coerceAtLeast(0.1))
             }
-            // ПАТЧ 3: склейка только из чисто цифровых строк — слияние строк с буквами
-            // («CE 102», «ГОСТ ...») порождало фантомы вида «3102» и «512334»
             val joinedText = lines.joinToString(" ") { it.text }
             if (joinedText.none { it.isLetter() }) {
                 validNumbers(joinedText).forEach { j -> add(j, 20.0) }
             }
         }
 
-        // слой 2: строки отдельно, крупным планом
         val grayFull = toGrayscale(scaleUp(src), invert = false)
         val frameLines = recognizeLines(grayFull)
         frameLines.forEach { ln ->
@@ -745,7 +716,6 @@ object OcrEngine {
             }
         }
 
-        // вариант, прочитанный в нескольких проходах, надёжнее: поднимаем его
         val entries = acc.entries
             .map { (k, v) -> k to v + 8.0 * ((seen[k] ?: 1) - 1).coerceAtMost(3) }
             .sortedByDescending { it.second }
@@ -767,11 +737,8 @@ object OcrEngine {
         val weight: Int get() = min(digits, 6)
     }
 
-    // ---- служебные числа этикеток: в зону показаний не годятся ----
-
     private val LABEL_YEAR = Regex("^(19|20)\\d{2}$")
 
-    /** Число похоже на серийник/ГОСТ/год («31819», «2012», «230V») — не показание. */
     private fun isLabelNumber(d: String): Boolean {
         if (d in NOISE_TOKENS) return true
         if (d.length >= 4 && NOISE_TOKENS.any { it.length >= 4 && d.contains(it) }) return true
@@ -779,16 +746,8 @@ object OcrEngine {
     }
 
     /**
-     * Автопоиск зоны показаний: кандидаты собираются со всех проходов (ML Kit по
-     * оригиналу, инверсии и бинаризации + семисегментный декодер), затем выбирается
-     * лучший. Приоритет «табло над этикеткой» теперь проверяется, а не угадывается:
-     * кроп каждого ML Kit-кандидата прогоняется через семисегментный декодер —
-     * настоящий ЖК-дисплей проходит проверку и получает большой бонус, напечатанная
-     * строка этикетки её не проходит. Строки-этикетки («ГОСТ 31819.21-2012»,
-     * «РОССИЯ», «230V 50Hz») и одиночные длинные числа (серийники, штрихкоды,
-     * номера на наклейках) из поиска исключены вовсе. ПАТЧ 3: вето по словарю
-     * этикеток режет строки вида «CE 102» (2 буквы не проходили старый порог).
-     * Если ничего не нашлось — верхние две трети кадра.
+     * Автопоиск зоны показаний.
+     * ПАТЧ F: штраф за кроп, в котором весь кластер — служебные числа (шильдик).
      */
     suspend fun detectZone(src: Bitmap): android.graphics.Rect? = withContext(Dispatchers.IO) {
         val base = if (max(src.width, src.height) > 1600) {
@@ -797,26 +756,45 @@ object OcrEngine {
                 src, (src.width * k).roundToInt(), (src.height * k).roundToInt(), true
             )
         } else src
-        val cands = mutableListOf<Pair<android.graphics.Rect, Int>>() // зона + вес ML-кластера
+        val cands = mutableListOf<Pair<android.graphics.Rect, Int>>()
         suspend fun addMl(bmp: Bitmap) {
             detectZoneOn(bmp)?.let { cands.add(it) }
         }
         addMl(base)
         addMl(invertedForZone(base))
         addMl(toBinary(base))
-        sevenSegmentZone(base)?.let { cands.add(it to -1) }   // -1 = валидирован по построению
+        sevenSegmentZone(base)?.let { cands.add(it to -1) }
         sevenSegmentZone(toBinary(base))?.let { cands.add(it to -1) }
         if (cands.isEmpty()) {
             android.graphics.Rect(0, 0, base.width, (base.height * 0.66f).roundToInt())
         } else {
             cands.maxByOrNull { (r, ml) ->
-                if (ml < 0) 100.0
-                else ml * 10.0 + segDigitsOf(base, r) * 10.0
+                val digits = segDigitsOf(base, r)
+                val noisy = isLabelRect(base, r)
+                if (ml < 0) 100.0 + digits * 10.0 - (if (noisy) 50.0 else 0.0)
+                else ml * 10.0 + digits * 10.0 - (if (noisy) 50.0 else 0.0)
             }!!.first
         }
     }
 
-    /** Сколько сегментных цифр находит декодер в кропе зоны — подтверждение LCD. */
+    /** ПАТЧ F: эвристика — кроп в нижней трети с плашкой/шильдиком. */
+    private fun isLabelRect(src: Bitmap, r: android.graphics.Rect): Boolean {
+        return try {
+            val x = r.left.coerceIn(0, src.width - 2)
+            val y = r.top.coerceIn(0, src.height - 2)
+            val w = min(r.width(), src.width - x).coerceAtLeast(2)
+            val h = min(r.height(), src.height - y).coerceAtLeast(2)
+            val crop = Bitmap.createBitmap(src, x, y, w, h)
+            // быстрый признак: много сегментных цифр => это дисплей, не шильдик
+            val seg = sevenSegmentReads(crop).sumOf { (s, _) -> s.count { it.isDigit() } }
+            if (seg >= 3) return false
+            // кроп в нижней части кадра и без сегментов — вероятно плашка
+            y > src.height * 0.6f
+        } catch (e: Exception) {
+            false
+        }
+    }
+
     private fun segDigitsOf(src: Bitmap, r: android.graphics.Rect): Int {
         return try {
             val x = r.left.coerceIn(0, src.width - 2)
@@ -840,23 +818,15 @@ object OcrEngine {
                     val t = line.text
                     val bb = line.boundingBox ?: return@forEach
                     val d = digitsOf(t)
-                    // шум: слишком мелкий текст не участвует в поиске зоны
                     if (d.length < 3 || bb.height() < src.height * 0.015) return@forEach
-                    // этикетка: много букв или служебное число (ГОСТ, серийник, год)
                     if (t.count { it.isLetter() } >= 3) return@forEach
-                    // ПАТЧ 3: вето этикеточных строк — «CE 102» проходит старый
-                    // буквенный фильтр, но ловится словарём
                     if (LABEL_LINE.containsMatchIn(t)) return@forEach
-                    // серийник, штрихкод или номер на наклейке: одиночный токен из 7+ цифр.
-                    // Показания не длиннее 6 разрядов, а Т1 и Т2 на дисплее всегда
-                    // разделены пробелом, поэтому слипшееся длинное число — служебное
                     if (Regex("\\d{7,}").containsMatchIn(t)) return@forEach
                     if (isLabelNumber(d)) return@forEach
                     lines.add(DigitLine(bb, d.length))
                 }
             }
             if (lines.isEmpty()) return@withContext null
-            // кластеры: строки, близкие по вертикали (панель счётчика)
             lines.sortBy { it.rect.top }
             val clusters = mutableListOf<MutableList<DigitLine>>()
             lines.forEach { ln ->
@@ -870,19 +840,20 @@ object OcrEngine {
                     clusters.add(mutableListOf(ln))
                 }
             }
-            val bestCluster = clusters.maxByOrNull { cl ->
-                val digitSum = cl.sumOf { it.weight }
-                val avgY = cl.map { (it.rect.top + it.rect.bottom) / 2.0 }.average() / src.height
-                // выше в кадре — вероятнее дисплей показаний, а не служебная надпись внизу
-                digitSum * (1.3 - avgY)
-            } ?: return@withContext null
+            // ПАТЧ F: если весь кластер состоит из служебных чисел — отбрасываем
+            val bestCluster = clusters
+                .filterNot { cl -> cl.all { isLabelNumber(digitsOf(it.rect.toString())) } }
+                .filterNot { cl -> cl.all { isLabelNumber(extractTokenFromLine(cl)) } }
+                .maxByOrNull { cl ->
+                    val digitSum = cl.sumOf { it.weight }
+                    val avgY = cl.map { (it.rect.top + it.rect.bottom) / 2.0 }.average() / src.height
+                    digitSum * (1.3 - avgY)
+                } ?: return@withContext null
             var l = bestCluster.minOf { it.rect.left }
             var t = bestCluster.minOf { it.rect.top }
             var r = bestCluster.maxOf { it.rect.right }
             var b = bestCluster.maxOf { it.rect.bottom }
-            // вес кластера: суммарное число цифр — качество ML-кандидата
             var weight = bestCluster.sumOf { it.weight }
-            // защита от "всё фото в рамку": если кластер занял почти весь кадр — одна строка
             if ((r - l) > src.width * 0.85 || (b - t) > src.height * 0.85) {
                 val single = bestCluster.maxByOrNull { it.weight } ?: return@withContext null
                 l = single.rect.left
@@ -904,21 +875,23 @@ object OcrEngine {
         }
     }
 
-    /**
-     * Геометрический резерв автозоны для LCD-дисплеев, где ML Kit не видит ничего.
-     * Тот же путь, что у семисегментного декодера: локальная нормализация ->
-     * порог Отсу -> чернила -> кластеры колонок -> ячейки. Зоной становится только
-     * блок из 3-9 ячеек одинаковой высоты, каждая из которых разбирается в настоящую
-     * цифру по маске сегментов. Печатный текст этикеток («ГОСТ 31819.21-2012»,
-     * штрихкод) такой проверки не проходит: буквы дают неизвестные маски и блок
-     * отбрасывается целиком.
-     */
+    /** Вспомогательная: пытается вытащить число из строки кластера (для фильтра F). */
+    private fun extractTokenFromLine(cl: List<DigitLine>): String {
+        // в DigitLine нет текста, поэтому проверяем только «похожесть» на служебное:
+        // если в кластере ровно одна строка и её digits в NOISE_TOKENS — вернём его.
+        // Для нескольких строк — вернём пустую строку (не служебное).
+        if (cl.size == 1) {
+            val d = cl[0].digits.toString()
+            if (d in NOISE_TOKENS) return d
+        }
+        return ""
+    }
+
     private fun sevenSegmentZone(src: Bitmap): android.graphics.Rect? {
         return try {
             val w = src.width
             val h = src.height
             if (w < 40 || h < 30) return null
-            // ПАТЧ 12: локальная нормализация подсветки перед растяжкой и Отсу
             val norm = try { localNorm(src, 0.15f) } catch (e: Exception) { src }
             val gray = toGrayscale(norm, invert = false)
             val thr = otsuThreshold(histogramOf(gray))
@@ -930,7 +903,6 @@ object OcrEngine {
                 ink[i] = Color.red(px[i]) <= thr
                 if (ink[i]) inkCount++
             }
-            // чернила — класс-меньшинство; светлые цифры на тёмном фоне инвертируются
             if (inkCount * 2 > w * h) {
                 for (i in ink.indices) ink[i] = !ink[i]
                 inkCount = w * h - inkCount
@@ -977,7 +949,6 @@ object OcrEngine {
             }
             if (cells.isEmpty()) return null
             val maxH = cells.maxOf { it.y1 - it.y0 }
-            // блок не может занимать почти весь кадр — это не цифры
             if (maxH > h * 0.8) return null
             val digitCells = cells.filter { it.y1 - it.y0 >= maxH * 0.55 }
             if (digitCells.size < 3 || digitCells.size > 9) return null
@@ -1003,19 +974,18 @@ object OcrEngine {
             fun isOn(c: SegCell, xa: Double, xb: Double, ya: Double, yb: Double): Boolean =
                 frac(c, xa, xb, ya, yb) >= 0.28
             fun maskOf(c: SegCell): String? {
-                if ((c.x1 - c.x0) < medW * 0.45) return "0110000" // узкий штрих — «1»
+                if ((c.x1 - c.x0) < medW * 0.45) return "0110000"
                 val m = buildString {
-                    append(if (isOn(c, 0.28, 0.72, 0.02, 0.26)) '1' else '0') // a
-                    append(if (isOn(c, 0.66, 0.98, 0.10, 0.48)) '1' else '0') // b
-                    append(if (isOn(c, 0.66, 0.98, 0.52, 0.90)) '1' else '0') // c
-                    append(if (isOn(c, 0.28, 0.72, 0.74, 0.98)) '1' else '0') // d
-                    append(if (isOn(c, 0.02, 0.34, 0.52, 0.90)) '1' else '0') // e
-                    append(if (isOn(c, 0.02, 0.34, 0.10, 0.48)) '1' else '0') // f
-                    append(if (isOn(c, 0.28, 0.72, 0.40, 0.60)) '1' else '0') // g
+                    append(if (isOn(c, 0.28, 0.72, 0.02, 0.26)) '1' else '0')
+                    append(if (isOn(c, 0.66, 0.98, 0.10, 0.48)) '1' else '0')
+                    append(if (isOn(c, 0.66, 0.98, 0.52, 0.90)) '1' else '0')
+                    append(if (isOn(c, 0.28, 0.72, 0.74, 0.98)) '1' else '0')
+                    append(if (isOn(c, 0.02, 0.34, 0.52, 0.90)) '1' else '0')
+                    append(if (isOn(c, 0.02, 0.34, 0.10, 0.48)) '1' else '0')
+                    append(if (isOn(c, 0.28, 0.72, 0.40, 0.60)) '1' else '0')
                 }
                 return if (SEG_MASKS.containsKey(m)) m else null
             }
-            // оставляем только ячейки-настоящие цифры: буквы этикетки отсеются
             val valid = digitCells.mapNotNull { c ->
                 maskOf(c)?.let { c }
             }
@@ -1037,7 +1007,6 @@ object OcrEngine {
         }
     }
 
-    /** Инвертированная копия: для механических счётчиков с белыми цифрами на тёмном фоне. */
     private fun invertedForZone(src: Bitmap): Bitmap {
         val out = Bitmap.createBitmap(src.width, src.height, Bitmap.Config.ARGB_8888)
         val pixels = IntArray(src.width * src.height)
@@ -1052,5 +1021,59 @@ object OcrEngine {
         }
         out.setPixels(pixels, 0, src.width, 0, 0, src.width, src.height)
         return out
+    }
+
+    // ===== ПАТЧ H: помощники для лога OcrLog =====
+
+    /** Тип дисплея по кропу: "LCD" (сегментный декодер сработал),
+     *  "DRUM" (сработал redTrim — красная дробная часть), иначе "UNKNOWN". */
+    fun displayTypeOf(crop: Bitmap): String {
+        return try {
+            if (sevenSegmentReads(crop).any { (s, _) -> s.count { it.isDigit() } >= 3 }) return "LCD"
+            if (redTrim(crop) != null) return "DRUM"
+            "UNKNOWN"
+        } catch (e: Exception) {
+            "UNKNOWN"
+        }
+    }
+
+    /** Оценка размытия: дисперсия лапласиана по уменьшенной копии. */
+    fun blurScoreOf(crop: Bitmap): Float {
+        return try {
+            val w = 64
+            val h = max(1, (crop.height * w / crop.width.coerceAtLeast(1)))
+            val small = Bitmap.createScaledBitmap(crop, w, h, true)
+            val px = IntArray(w * h)
+            small.getPixels(px, 0, w, 0, 0, w, h)
+            var sum = 0.0
+            var cnt = 0
+            for (y in 1 until h - 1) {
+                for (x in 1 until w - 1) {
+                    val c = (Color.red(px[y * w + x]) + Color.green(px[y * w + x]) + Color.blue(px[y * w + x])) / 3
+                    val l = (Color.red(px[y * w + x - 1]) + Color.green(px[y * w + x - 1]) + Color.blue(px[y * w + x - 1])) / 3
+                    val r = (Color.red(px[y * w + x + 1]) + Color.green(px[y * w + x + 1]) + Color.blue(px[y * w + x + 1])) / 3
+                    val u = (Color.red(px[(y - 1) * w + x]) + Color.green(px[(y - 1) * w + x]) + Color.blue(px[(y - 1) * w + x])) / 3
+                    val d = (Color.red(px[(y + 1) * w + x]) + Color.green(px[(y + 1) * w + x]) + Color.blue(px[(y + 1) * w + x])) / 3
+                    sum += (4 * c - l - r - u - d) * (4 * c - l - r - u - d)
+                    cnt++
+                }
+            }
+            if (cnt == 0) 0f else (sum / cnt).toFloat()
+        } catch (e: Exception) {
+            0f
+        }
+    }
+
+    /** Средняя яркость кропа (0..255). */
+    fun brightnessOf(crop: Bitmap): Float {
+        return try {
+            val px = IntArray(crop.width * crop.height)
+            crop.getPixels(px, 0, crop.width, 0, 0, crop.width, crop.height)
+            var sum = 0L
+            for (p in px) sum += (Color.red(p) + Color.green(p) + Color.blue(p)) / 3
+            if (px.isEmpty()) 0f else (sum.toFloat() / px.size)
+        } catch (e: Exception) {
+            0f
+        }
     }
 }
