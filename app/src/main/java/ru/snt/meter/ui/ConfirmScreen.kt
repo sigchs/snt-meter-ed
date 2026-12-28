@@ -187,7 +187,6 @@ fun ConfirmScreen(step: Int, onDone: (String, String) -> Unit, onCancel: () -> U
             modifier = Modifier.fillMaxWidth()
         )
 
-        // Диагностика сегментного декодера
         val segDbg = Session.pendingSegDebug
         if (!segDbg.isNullOrEmpty()) {
             Text(
@@ -200,7 +199,6 @@ fun ConfirmScreen(step: Int, onDone: (String, String) -> Unit, onCancel: () -> U
             )
         }
 
-        // Подсказка по сумме
         val expVal = expected?.toLongOrNull()
         val entered = value.toLongOrNull()
         val mismatchTol = 10L
