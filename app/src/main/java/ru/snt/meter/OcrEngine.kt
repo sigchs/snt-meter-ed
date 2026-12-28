@@ -776,7 +776,7 @@ object OcrEngine {
         }
     }
 
-    private suspend fun detectZoneOn(src: Bitmap): android.graphics.Rect? = withContext(Dispatchers.IO) {
+    private suspend fun detectZoneOn(src: Bitmap): Pair<android.graphics.Rect, Int>? = withContext(Dispatchers.IO) {
         try {
             val image = InputImage.fromBitmap(src, 0)
             val res = recognizer.process(image).await()
@@ -790,10 +790,10 @@ object OcrEngine {
                     if (d.length < 3 || bb.height() < src.height * 0.015) return@forEach
                     // этикетка: много букв или служебное число (ГОСТ, серийник, год)
                     if (t.count { it.isLetter() } >= 3) return@forEach
-                    // серийник, штрихкод или номер на наклейке: 7+ цифр подряд.
-                    // Показания не длиннее 6 разрядов, а Т1 и Т2 на дисплее
-                    // всегда разделены пробелом, так что слипшееся длинное число — служебное
-                    if (t.windowed(7).any { w -> w.all { it.isDigit() } }) return@forEach
+                    // серийник, штрихкод или номер на наклейке: одиночный токен из 7+ цифр.
+                    // Показания не длиннее 6 разрядов, а Т1 и Т2 на дисплее всегда
+                    // разделены пробелом, поэтому слипшееся длинное число — служебное
+                    if (Regex("\\d{7,}").containsMatchIn(t)) return@forEach
                     if (isLabelNumber(d)) return@forEach
                     lines.add(DigitLine(bb, d.length))
                 }
@@ -823,6 +823,8 @@ object OcrEngine {
             var t = bestCluster.minOf { it.rect.top }
             var r = bestCluster.maxOf { it.rect.right }
             var b = bestCluster.maxOf { it.rect.bottom }
+            // вес кластера: суммарное число цифр — качество ML-кандидата
+            var weight = bestCluster.sumOf { it.weight }
             // защита от "всё фото в рамку": если кластер занял почти весь кадр — одна строка
             if ((r - l) > src.width * 0.85 || (b - t) > src.height * 0.85) {
                 val single = bestCluster.maxByOrNull { it.weight } ?: return@withContext null
@@ -830,6 +832,7 @@ object OcrEngine {
                 t = single.rect.top
                 r = single.rect.right
                 b = single.rect.bottom
+                weight = single.weight
             }
             val dw = ((r - l) * 0.15).roundToInt()
             val dh = ((b - t) * 0.60).roundToInt().coerceAtLeast(src.height / 17)
@@ -838,7 +841,7 @@ object OcrEngine {
                 max(0, t - dh),
                 min(src.width, r + dw),
                 min(src.height, b + dh)
-            )
+            ) to weight
         } catch (e: Exception) {
             null
         }
