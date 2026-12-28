@@ -123,6 +123,22 @@ object OcrEngine {
         }
     }
 
+    /** ПАТЧ 11: не применять greenBgTrim, если фон тёплый (Меркурий 231 AT-01). */
+    private fun isWarmBackground(src: Bitmap): Boolean {
+        return try {
+            val w = src.width; val h = src.height
+            val px = IntArray(w * h)
+            src.getPixels(px, 0, w, 0, 0, w, h)
+            var r = 0L; var g = 0L; var n = 0
+            for (i in 0 until px.size step max(1, px.size / 500)) {
+                val p = px[i]
+                r += Color.red(p); g += Color.green(p); n++
+            }
+            if (n == 0) return false
+            (r - g) / n > 20
+        } catch (e: Exception) { false }
+    }
+
     private fun greenBgTrim(src: Bitmap): Bitmap {
         val w = src.width
         val h = src.height
@@ -265,14 +281,21 @@ object OcrEngine {
         )
     }
 
-    /** ПАТЧ 1: клип 2%..98% — убирает пересвет/тени, поднимает контраст бледного ЖК. */
+    /** ПАТЧ 2: адаптивный клип + гамма при пересвете. */
     private fun toGrayscale(src: Bitmap, invert: Boolean): Bitmap {
         val out = Bitmap.createBitmap(src.width, src.height, Bitmap.Config.ARGB_8888)
         val pixels = IntArray(src.width * src.height)
         src.getPixels(pixels, 0, src.width, 0, 0, src.width, src.height)
         val hist = IntArray(256)
-        for (p in pixels) hist[(Color.red(p) + Color.green(p) + Color.blue(p)) / 3]++
-        val clip = (pixels.size * 2) / 100
+        var sum = 0L
+        for (p in pixels) {
+            val v = (Color.red(p) + Color.green(p) + Color.blue(p)) / 3
+            hist[v]++
+            sum += v
+        }
+        val mean = if (pixels.isEmpty()) 0 else (sum / pixels.size).toInt()
+        val clipPct = if (mean < 90 || mean > 170) 1 else 2
+        val clip = (pixels.size * clipPct) / 100
         var mn = 0
         var acc = 0
         while (mn < 255 && acc < clip) { acc += hist[mn]; mn++ }
@@ -285,6 +308,9 @@ object OcrEngine {
             val p = pixels[i]
             var v = (Color.red(p) + Color.green(p) + Color.blue(p)) / 3
             v = ((v - mn) * 255 / range).coerceIn(0, 255)
+            if (mean > 160) {
+                v = (255.0 * Math.pow(v / 255.0, 0.7)).roundToInt().coerceIn(0, 255)
+            }
             if (invert) v = 255 - v
             pixels[i] = Color.rgb(v, v, v)
         }
@@ -325,21 +351,17 @@ object OcrEngine {
         return thr
     }
 
-    /** ПАТЧ 2: Otsu вместо p20+12; для бледного ЖК (std<60) — Otsu-15. */
-    private fun segmentThreshold(hist: IntArray): Int {
+    /** ПАТЧ 1: Otsu − 15, с поправкой на пересвет/тёмный. */
+    private fun segmentThreshold(hist: IntArray, brightness: Float): Int {
         val total = hist.sum()
         if (total == 0) return 127
-        var sum = 0.0
-        var sum2 = 0.0
-        for (i in 0..255) {
-            val f = hist[i].toDouble()
-            sum += i * f
-            sum2 += i * i * f
-        }
-        val mean = sum / total
-        val std = kotlin.math.sqrt((sum2 / total - mean * mean).coerceAtLeast(0.0))
         val otsu = otsuThreshold(hist)
-        return if (std < 60.0) (otsu - 15).coerceIn(30, 200) else otsu
+        val delta = when {
+            brightness > 160f -> 25
+            brightness < 60f -> 10
+            else -> 15
+        }
+        return (otsu - delta).coerceIn(30, 200)
     }
 
     private fun toBinary(src: Bitmap): Bitmap {
@@ -425,11 +447,12 @@ object OcrEngine {
             val h = bmp.height
             dbg.append("size=${w}x$h;")
             if (w < 40 || h < 30) { dbg.append("fail=size;"); lastSegDebug = dbg.toString(); return emptyList() }
-            val greenless = try { greenBgTrim(bmp) } catch (e: Exception) { bmp }
+            val brightness = brightnessOf(bmp)
+            val greenless = if (isWarmBackground(bmp)) bmp else try { greenBgTrim(bmp) } catch (e: Exception) { bmp }
             val norm = try { localNorm(greenless, 0.15f) } catch (e: Exception) { greenless }
             val gray = toGrayscale(norm, invert = false)
             val hist = histogramOf(gray)
-            val thr = segmentThreshold(hist)
+            val thr = segmentThreshold(hist, brightness)
             dbg.append("thr=$thr;")
             val px = IntArray(w * h)
             gray.getPixels(px, 0, w, 0, 0, w, h)
@@ -451,8 +474,8 @@ object OcrEngine {
                     if (ink[y * w + x]) colInk[x]++
                 }
             }
-            // ПАТЧ 4: colThr = h/30 (было h/60) — разбивает слипшиеся цифры
-            val colThr = max(1, h / 30)
+            // ПАТЧ 4: colThr = h/10
+            val colThr = max(1, h / 10)
             val runs = mutableListOf<SegRun>()
             var start = -1
             var gap = 0
@@ -488,10 +511,11 @@ object OcrEngine {
             }
             dbg.append("cells=${cells.size};")
             if (cells.isEmpty()) { dbg.append("fail=cells;"); lastSegDebug = dbg.toString(); return emptyList() }
-            val maxH = cells.maxOf { it.y1 - it.y0 }
+            // ПАТЧ 3: maxH по ячейкам с шириной < 0.4*w
+            val widthFiltered = cells.filter { (it.x1 - it.x0) < w * 0.4 }
+            val maxH = (widthFiltered.ifEmpty { cells }).maxOf { it.y1 - it.y0 }
             dbg.append("maxH=$maxH/h=$h;")
-            // ПАТЧ 3: maxH до 0.98 (было 0.92)
-            if (maxH > h * 0.98) { dbg.append("fail=maxH;"); lastSegDebug = dbg.toString(); return emptyList() }
+            if (maxH > h * 0.99) { dbg.append("fail=maxH;"); lastSegDebug = dbg.toString(); return emptyList() }
             val digitCells = cells.filter { it.y1 - it.y0 >= maxH * 0.55 }
             dbg.append("digitCells=${digitCells.size};")
             if (digitCells.isEmpty()) { dbg.append("fail=digitCells;"); lastSegDebug = dbg.toString(); return emptyList() }
@@ -529,7 +553,7 @@ object OcrEngine {
                 }
                 if (ch < maxH * 0.55) continue
                 val cw = c.x1 - c.x0
-                // ПАТЧ 5: узкая «1» — по соотношению сторон, без маски
+                // ПАТЧ 5: узкая «1» по ширине/высоте
                 if (cw < medW * 0.45 || ch.toFloat() / cw.coerceAtLeast(1) > 2.5f) {
                     sb.append('1')
                     digits++
@@ -549,7 +573,7 @@ object OcrEngine {
                     sb.append(SEG_MASKS[mask]!!)
                 } else {
                     val near = nearestMask(mask)
-                    // ПАТЧ 6: допускаем dist <= 3 для узких ячеек
+                    // ПАТЧ 6: dist <= 3 для узких
                     val maxDist = if (cw < medW * 0.6) 3 else 2
                     if (near == null || near.second > maxDist) {
                         dbg.append("fail=mask;")
@@ -638,7 +662,7 @@ object OcrEngine {
     }
 
     private val LABEL_LINE = Regex(
-        "(?i)(гост|меркурий|энергомера|neva|мир|eac|имп|imp|а\\s*=|230\\s*v|50\\s*hz|kw|ce\\s*\\d{2,3}|тариф)"
+        "(?i)(гост|меркурий|энергомера|neva|мир|eac|имп|imp|а\\s*=|230\\s*v|50\\s*hz|kw|ce\\s*\\d{2,3}|тариф|tr|phase)"
     )
 
     private fun labelVeto(text: String): Double =
@@ -718,7 +742,7 @@ object OcrEngine {
                 val looksGlued = num.length in 4..6 && (
                     allNums.any { it == prefix1 } ||
                     allNums.any { it == prefix2 } ||
-                    (hasFraction && num.length >= 5) ||
+                    (hasFraction && num.length >= 4) ||
                     (num.endsWith("0") && prefix1.toLongOrNull()?.let { it in 1..MAX_READING } == true)
                 )
                 val gluedMul = if (looksGlued) 0.6 else 1.0
@@ -741,12 +765,13 @@ object OcrEngine {
             }
         }
 
+        val isDrum = redTrim(src) != null
         passes(src).forEach { bmp ->
             val lines = recognizeLines(bmp)
             lines.forEach { ln ->
                 scoreNumbers(ln.text, 0.5, ln.cyFrac, ln.hFrac)
             }
-            addSegReads(sevenSegmentReads(bmp), 1.0)
+            if (!isDrum) addSegReads(sevenSegmentReads(bmp), 1.0)
             val joinedText = lines.joinToString(" ") { it.text }
             if (joinedText.none { it.isLetter() }) {
                 validNumbers(joinedText).forEach { j -> add(j, 20.0) }
@@ -766,13 +791,13 @@ object OcrEngine {
                 recognizeLines(pass).forEach { sub ->
                     scoreNumbers(sub.text, 1.2, sub.cyFrac, sub.hFrac)
                 }
-                addSegReads(sevenSegmentReads(pass), 1.2)
+                if (!isDrum) addSegReads(sevenSegmentReads(pass), 1.2)
             }
         }
 
-        // ПАТЧ 8: expected — подсказка (score 120), а не кандидат №1.
+        // ПАТЧ 8: expected — подсказка (60), не ранг 1
         expected?.takeIf { isValidReading(it) }?.let { e ->
-            if (!acc.containsKey(e)) acc[e] = 120.0
+            if (!acc.containsKey(e) && acc.isNotEmpty()) acc[e] = 60.0
         }
 
         val entries = acc.entries
@@ -829,18 +854,20 @@ object OcrEngine {
         if (cands.isEmpty()) {
             findSegmentBand(base) ?: android.graphics.Rect(0, 0, base.width, (base.height * 0.66f).roundToInt())
         } else {
+            // ПАТЧ 9: приоритет sevenSegmentZone (+200), штраф -250 за segDigits==0
             cands.maxByOrNull { (r, ml) ->
                 val digits = segDigitsOf(base, r)
                 val noisy = isLabelRect(base, r)
                 val area = (r.width().toFloat() * r.height()) / (base.width * base.height)
                 val areaPenalty = if (area > 0.5f) (area - 0.5f) * 200.0 else 0.0
-                (if (ml < 0) 100.0 else ml * 10.0) + digits * 10.0
-                    - (if (noisy) 50.0 else 0.0) - areaPenalty
+                val segBonus = if (ml < 0) 200.0 else 0.0
+                val segPenalty = if (digits == 0) 250.0 else 0.0
+                (if (ml < 0) 100.0 else ml * 10.0) + digits * 10.0 + segBonus
+                    - (if (noisy) 50.0 else 0.0) - areaPenalty - segPenalty
             }!!.first
         }
     }
 
-    /** ПАТЧ 7: полоса цифр по дисперсии (цифры — высокий контраст, плата — низкий). */
     private fun findDigitBand(src: Bitmap): android.graphics.Rect? {
         return try {
             val w = src.width
@@ -992,10 +1019,11 @@ object OcrEngine {
             val w = src.width
             val h = src.height
             if (w < 40 || h < 30) return null
-            val greenless = try { greenBgTrim(src) } catch (e: Exception) { src }
+            val brightness = brightnessOf(src)
+            val greenless = if (isWarmBackground(src)) src else try { greenBgTrim(src) } catch (e: Exception) { src }
             val norm = try { localNorm(greenless, 0.15f) } catch (e: Exception) { greenless }
             val gray = toGrayscale(norm, invert = false)
-            val thr = segmentThreshold(histogramOf(gray))
+            val thr = segmentThreshold(histogramOf(gray), brightness)
             val px = IntArray(w * h)
             gray.getPixels(px, 0, w, 0, 0, w, h)
             val ink = BooleanArray(w * h)
@@ -1015,7 +1043,7 @@ object OcrEngine {
                     if (ink[y * w + x]) colInk[x]++
                 }
             }
-            val colThr = max(1, h / 30)
+            val colThr = max(1, h / 10)
             val runs = mutableListOf<SegRun>()
             var start = -1
             var gap = 0
@@ -1049,8 +1077,9 @@ object OcrEngine {
                 if (y1 > y0) cells.add(SegCell(r.x0, r.x1, y0, y1))
             }
             if (cells.isEmpty()) return null
-            val maxH = cells.maxOf { it.y1 - it.y0 }
-            if (maxH > h * 0.98) return null
+            val widthFiltered = cells.filter { (it.x1 - it.x0) < w * 0.4 }
+            val maxH = (widthFiltered.ifEmpty { cells }).maxOf { it.y1 - it.y0 }
+            if (maxH > h * 0.99) return null
             val digitCells = cells.filter { it.y1 - it.y0 >= maxH * 0.55 }
             if (digitCells.size < 2 || digitCells.size > 10) return null
             val widths = digitCells.map { it.x1 - it.x0 }.sorted()
