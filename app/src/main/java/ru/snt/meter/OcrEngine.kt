@@ -352,13 +352,13 @@ object OcrEngine {
     private fun segmentThreshold(hist: IntArray, brightness: Float): Int {
         val total = hist.sum()
         if (total == 0) return 127
-        val otsu = otsuThreshold(hist)
+        val otsu = otsuThreshold(hist).coerceAtMost(160)
         val delta = when {
             brightness > 160f -> 25
             brightness < 60f -> 10
             else -> 15
         }
-        return (otsu - delta).coerceIn(30, 200)
+        return (otsu - delta).coerceIn(30, 160)
     }
 
     private fun toBinary(src: Bitmap): Bitmap {
@@ -398,7 +398,7 @@ object OcrEngine {
         return out
     }
 
-    private val SEG_MASKS: Map<String, Char> = mapOf(
+    internal val SEG_MASKS: Map<String, Char> = mapOf(
         "1111110" to '0',
         "0110000" to '1',
         "1101101" to '2',
@@ -411,7 +411,7 @@ object OcrEngine {
         "1111011" to '9'
     )
 
-    private fun nearestMask(mask: String): Pair<Char, Int>? {
+    internal fun nearestMask(mask: String): Pair<Char, Int>? {
         var best: Pair<Char, Int>? = null
         var bestOnes = -1
         for ((m, d) in SEG_MASKS) {
@@ -471,7 +471,7 @@ object OcrEngine {
                     if (ink[y * w + x]) colInk[x]++
                 }
             }
-            val colThr = max(1, h / 10)
+            val colThr = max(1, min(inkCount / (w * 4), h / 20))
             val runs = mutableListOf<SegRun>()
             var start = -1
             var gap = 0
@@ -514,10 +514,11 @@ object OcrEngine {
             val digitCells = cells.filter { it.y1 - it.y0 >= maxH * 0.55 }
             dbg.append("digitCells=${digitCells.size};")
             if (digitCells.isEmpty()) { dbg.append("fail=digitCells;"); lastSegDebug = dbg.toString(); return emptyList() }
-            val maxBottom = digitCells.maxOf { it.y1 }
-            val widths = digitCells.map { it.x1 - it.x0 }.sorted()
+            val wide = digitCells.filter { (it.x1 - it.x0) >= 6 }
+            val widths = (wide.ifEmpty { digitCells }).map { it.x1 - it.x0 }.sorted()
             val medW = widths[widths.size / 2].coerceAtLeast(3)
             dbg.append("medW=$medW;")
+            val maxBottom = digitCells.maxOf { it.y1 }
             fun frac(c: SegCell, xa: Double, xb: Double, ya: Double, yb: Double): Double {
                 val l = Math.round(c.x0 + (c.x1 - c.x0) * xa).toInt()
                 val r2 = Math.round(c.x0 + (c.x1 - c.x0) * xb).toInt()
@@ -548,7 +549,7 @@ object OcrEngine {
                 }
                 if (ch < maxH * 0.55) continue
                 val cw = c.x1 - c.x0
-                if (cw < medW * 0.45 || ch.toFloat() / cw.coerceAtLeast(1) > 2.5f) {
+                if ((cw < medW * 0.45 || ch.toFloat() / cw.coerceAtLeast(1) > 2.5f) && cw >= 3) {
                     sb.append('1')
                     digits++
                     continue
@@ -786,10 +787,6 @@ object OcrEngine {
                 }
                 if (!isDrum) addSegReads(sevenSegmentReads(pass), 1.2)
             }
-        }
-
-        expected?.takeIf { isValidReading(it) }?.let { e ->
-            if (!acc.containsKey(e) && acc.isNotEmpty()) acc[e] = 60.0
         }
 
         val entries = acc.entries
@@ -1034,7 +1031,7 @@ object OcrEngine {
                     if (ink[y * w + x]) colInk[x]++
                 }
             }
-            val colThr = max(1, h / 10)
+            val colThr = max(1, min(inkCount / (w * 4), h / 20))
             val runs = mutableListOf<SegRun>()
             var start = -1
             var gap = 0
@@ -1073,7 +1070,8 @@ object OcrEngine {
             if (maxH > h * 0.99) return null
             val digitCells = cells.filter { it.y1 - it.y0 >= maxH * 0.55 }
             if (digitCells.size < 2 || digitCells.size > 10) return null
-            val widths = digitCells.map { it.x1 - it.x0 }.sorted()
+            val wide = digitCells.filter { (it.x1 - it.x0) >= 6 }
+            val widths = (wide.ifEmpty { digitCells }).map { it.x1 - it.x0 }.sorted()
             val medW = widths[widths.size / 2].coerceAtLeast(3)
             fun frac(c: SegCell, xa: Double, xb: Double, ya: Double, yb: Double): Double {
                 val l = Math.round(c.x0 + (c.x1 - c.x0) * xa).toInt()
