@@ -7,7 +7,7 @@ import androidx.compose.material3.ExtendedFloatingActionButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.*
-import androidx.compose..Modifier
+import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.Dispatchers
@@ -16,8 +16,7 @@ import kotlinx.coroutines.withContext
 
 /**
  * Плавающая кнопка «Экспорт лога»: собирает files/ocr_dataset (log.jsonl и
- * кропы) в zip и сохраняет в «Загрузки». Ставится поверх любого экрана,
- * сейчас — в правом нижнем углу главной вкладки и журнала (App.kt).
+ * кропы + tuner_report.json) в zip и сохраняет в «Загрузки».
  */
 @Composable
 fun OcrExportButton(modifier: Modifier = Modifier) {
