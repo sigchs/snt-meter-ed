@@ -1,108 +1,1103 @@
 package ru.snt.meter
 
-import android.content.Context
-import org.json.JSONArray
-import org.json.JSONObject
-import java.io.File
-import java.io.FileOutputStream
+import android.graphics.Bitmap
+import android.graphics.Color
+import com.google.mlkit.vision.common.InputImage
+import com.google.mlkit.vision.text.TextRecognition
+import com.google.mlkit.vision.text.latin.TextRecognizerOptions
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.tasks.await
+import kotlinx.coroutines.withContext
+import kotlin.math.abs
 import kotlin.math.max
+import kotlin.math.min
 import kotlin.math.roundToInt
 
-object OcrLog {
-    private const val MAX_CROP_SIDE = 160
+object OcrEngine {
 
-    fun append(
-        c: Context,
-        plot: Int,
-        label: String,
-        crop: android.graphics.Bitmap?,
-        candidates: List<String>,
-        scores: List<Double>,
-        chosen: String?,
-        origin: String?,
-        displayType: String? = null,
-        expected: String? = null,
-        sibling: String? = null,
-        blurScore: Float? = null,
-        brightness: Float? = null
-    ) {
-        runCatching {
-            val dir = File(c.filesDir, "ocr_dataset").apply { mkdirs() }
-            val o = JSONObject()
-            o.put("ts", System.currentTimeMillis())
-            o.put("plot", plot)
-            o.put("label", label)
-            if (crop != null) {
-                val k = MAX_CROP_SIDE.toFloat() / maxOf(crop.width, crop.height, 1)
-                val small = if (k < 1f) android.graphics.Bitmap.createScaledBitmap(
-                    crop, (crop.width * k).roundToInt().coerceAtLeast(1),
-                    (crop.height * k).roundToInt().coerceAtLeast(1), true
-                ) else crop
-                val name = "c_" + System.currentTimeMillis() + ".jpg"
-                FileOutputStream(File(dir, name)).use { out ->
-                    small.compress(android.graphics.Bitmap.CompressFormat.JPEG, 80, out)
+    data class OcrOutput(
+        val best: String?,
+        val candidates: List<String>,
+        val scores: List<Double>
+    )
+
+    private val recognizer by lazy {
+        TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS)
+    }
+
+    private val charMap = mapOf(
+        'O' to "0", 'o' to "0", 'О' to "0", 'о' to "0", 'D' to "0", 'Q' to "0",
+        'I' to "1", 'l' to "1", 'i' to "1", 'L' to "1", 'Ь' to "1", 'Г' to "1",
+        'Z' to "2", 'z' to "2",
+        'З' to "3", 'з' to "3", 'E' to "3",
+        'Ч' to "4", 'ч' to "4", 'A' to "4", 'У' to "4",
+        'S' to "5", 's' to "5", '$' to "5",
+        'G' to "6", 'б' to "6", 'b' to "6",
+        'T' to "7", '?' to "7",
+        'B' to "8", '&' to "8", 'В' to "8",
+        'g' to "9", 'q' to "9", 'Р' to "9"
+    )
+
+    private fun digitsOf(s: String): String {
+        val sb = StringBuilder()
+        s.uppercase().forEach { ch ->
+            when {
+                ch.isDigit() -> sb.append(ch)
+                charMap.containsKey(ch) -> sb.append(charMap[ch])
+            }
+        }
+        return sb.toString()
+    }
+
+    const val MAX_READING = 999999L
+
+    private fun isValidReading(s: String): Boolean {
+        if (s.isEmpty() || s.length > 6 || s.any { !it.isDigit() }) return false
+        val v = s.toLongOrNull() ?: return false
+        return v in 1..MAX_READING
+    }
+
+    private fun validNumbers(line: String): List<String> {
+        val out = LinkedHashSet<String>()
+        val fraction = Regex("(\\d{1,6})\\s*[,.;:]\\s*\\d{1,3}(?!\\d)")
+        fraction.findAll(line).forEach { m ->
+            val ip = m.groupValues[1]
+            if (isValidReading(ip)) out.add(ip)
+        }
+        val glued = Regex("\\d{2,5}\\s+(\\d{1,2})\\s*[,.;:]\\s*(\\d{1,3})(?!\\d)")
+        glued.findAll(line).forEach { m ->
+            val g = m.groupValues[1] + m.groupValues[2]
+            if (g.length in 4..6 && isValidReading(g)) out.add(g)
+        }
+        val work = line.replace(Regex("\\d{1,6}\\s*[,.;:]\\s*\\d{1,3}(?!\\d)"), " ")
+        val tokens = Regex("\\d+").findAll(work).map { it.value to it.range }.toList()
+        tokens.forEachIndexed { i, (v, rg) ->
+            val d = digitsOf(v)
+            if (!isValidReading(d)) return@forEachIndexed
+            if (d.length <= 3) {
+                val afterLong = tokens.any { j ->
+                    j.second.last < rg.first && rg.first - j.second.last <= 2 &&
+                        digitsOf(j.first).length >= 4
                 }
-                o.put("crop", name)
+                if (afterLong) return@forEachIndexed
             }
-            val ca = JSONArray()
-            candidates.forEachIndexed { i, v ->
-                ca.put(JSONObject().put("v", v).put("score", scores.getOrElse(i) { 0.0 }))
+            out.add(d)
+        }
+        val joined = digitsOf(work)
+        if (isValidReading(joined)) out.add(joined)
+        return out.map { it.trimStart('0') }.filter { it.isNotEmpty() }.distinct()
+    }
+
+    private class OcrLine(
+        val text: String,
+        val lFrac: Float, val tFrac: Float, val rFrac: Float, val bFrac: Float
+    ) {
+        val cyFrac: Float get() = (tFrac + bFrac) / 2f
+        val hFrac: Float get() = bFrac - tFrac
+    }
+
+    private suspend fun recognizeLines(bmp: Bitmap): List<OcrLine> {
+        val image = InputImage.fromBitmap(bmp, 0)
+        return withContext(Dispatchers.IO) {
+            try {
+                val res = recognizer.process(image).await()
+                res.textBlocks.flatMap { it.lines }.mapNotNull { ln ->
+                    val t = ln.text
+                    if (t.isBlank()) return@mapNotNull null
+                    val bb = ln.boundingBox
+                    if (bb == null) OcrLine(t, 0f, 0.45f, 1f, 0.55f)
+                    else OcrLine(
+                        t,
+                        bb.left.toFloat() / bmp.width,
+                        bb.top.toFloat() / bmp.height,
+                        bb.right.toFloat() / bmp.width,
+                        bb.bottom.toFloat() / bmp.height
+                    )
+                }
+            } catch (e: Exception) {
+                emptyList()
             }
-            o.put("candidates", ca)
-            if (chosen != null) {
-                o.put("chosen", chosen)
-                o.put("origin", origin ?: "?")
-            }
-            if (displayType != null) o.put("displayType", displayType)
-            if (expected != null) o.put("expected", expected)
-            if (sibling != null) o.put("sibling", sibling)
-            if (blurScore != null) o.put("blurScore", blurScore.toDouble())
-            if (brightness != null) o.put("brightness", brightness.toDouble())
-            File(dir, "log.jsonl").appendText(o.toString() + "\n")
         }
     }
 
-    fun export(c: Context): String? {
-        val dir = File(c.filesDir, "ocr_dataset")
-        val log = File(dir, "log.jsonl")
-        if (!log.exists() || log.length() == 0L) return null
-        val stamp = java.text.SimpleDateFormat("yyyyMMdd_HHmmss", java.util.Locale.US)
-            .format(java.util.Date())
-        val name = "snt_meter_ocr_" + stamp + ".zip"
-        return runCatching {
-            if (android.os.Build.VERSION.SDK_INT >= 29) {
-                val values = android.content.ContentValues().apply {
-                    put(android.provider.MediaStore.MediaColumns.DISPLAY_NAME, name)
-                    put(android.provider.MediaStore.MediaColumns.MIME_TYPE, "application/zip")
-                    put(
-                        android.provider.MediaStore.MediaColumns.RELATIVE_PATH,
-                        android.os.Environment.DIRECTORY_DOWNLOADS
-                    )
-                }
-                val uri = c.contentResolver.insert(
-                    android.provider.MediaStore.Downloads.EXTERNAL_CONTENT_URI, values
-                ) ?: return null
-                c.contentResolver.openOutputStream(uri)?.use { out -> zipDir(dir, out) }
-            } else {
-                val downloads = android.os.Environment.getExternalStoragePublicDirectory(
-                    android.os.Environment.DIRECTORY_DOWNLOADS
-                )
-                downloads.mkdirs()
-                FileOutputStream(File(downloads, name)).use { out -> zipDir(dir, out) }
-            }
-            "Загрузки/" + name
-        }.getOrNull()
+    private fun greenBgTrim(src: Bitmap): Bitmap {
+        val w = src.width
+        val h = src.height
+        val out = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+        val px = IntArray(w * h)
+        src.getPixels(px, 0, w, 0, 0, w, h)
+        for (i in px.indices) {
+            val p = px[i]
+            val r = Color.red(p)
+            val g = Color.green(p)
+            val v = ((r - g) * 3 + 255).coerceIn(0, 255)
+            px[i] = Color.rgb(v, v, v)
+        }
+        out.setPixels(px, 0, w, 0, 0, w, h)
+        return out
     }
 
-    private fun zipDir(dir: File, out: java.io.OutputStream) {
-        java.util.zip.ZipOutputStream(out).use { z ->
-            dir.listFiles { f -> f.isFile }
-                ?.sortedBy { it.name }
-                ?.forEach { f ->
-                    z.putNextEntry(java.util.zip.ZipEntry(f.name))
-                    f.inputStream().use { it.copyTo(z) }
-                    z.closeEntry()
+    private fun redTrim(src: Bitmap): Bitmap? {
+        val w = src.width
+        val h = src.height
+        if (w < 30 || h < 20) return null
+        return try {
+            val px = IntArray(w * h)
+            src.getPixels(px, 0, w, 0, 0, w, h)
+            val colCounts = IntArray(w)
+            var redCount = 0
+            for (y in 0 until h) {
+                val rowOff = y * w
+                for (x in 0 until w) {
+                    val p = px[rowOff + x]
+                    val r = Color.red(p)
+                    if (r > 120 && r - Color.green(p) > 50 && r - Color.blue(p) > 50) {
+                        redCount++
+                        colCounts[x]++
+                    }
                 }
+            }
+            if (redCount.toDouble() / (w * h) < 0.015) return null
+            val colThr = max(1, h / 40)
+            var firstRed = -1
+            for (x in 0 until w) {
+                if (colCounts[x] >= colThr) { firstRed = x; break }
+            }
+            if (firstRed <= 0) return null
+            if (firstRed < w * 0.65) return null
+            val cut = (firstRed - w * 0.02).roundToInt().coerceAtLeast(w / 4)
+            if (cut >= w - 4) return null
+            Bitmap.createBitmap(src, 0, 0, cut, h)
+        } catch (e: Exception) {
+            null
+        }
+    }
+
+    private fun localNorm(src: Bitmap, radiusFrac: Float): Bitmap {
+        val w = src.width
+        val h = src.height
+        if (w < 24 || h < 16) return src
+        return try {
+            val k = radiusFrac.coerceIn(0.02f, 0.5f)
+            val sw = (w * k).roundToInt().coerceAtLeast(2)
+            val sh = (h * k).roundToInt().coerceAtLeast(2)
+            val small = Bitmap.createScaledBitmap(src, sw, sh, true)
+            val blur = Bitmap.createScaledBitmap(small, w, h, true)
+            val bp = IntArray(w * h)
+            blur.getPixels(bp, 0, w, 0, 0, w, h)
+            val sp = IntArray(w * h)
+            src.getPixels(sp, 0, w, 0, 0, w, h)
+            for (i in sp.indices) {
+                val p = sp[i]
+                val v = (Color.red(p) + Color.green(p) + Color.blue(p)) / 3
+                val b = (Color.red(bp[i]) + Color.green(bp[i]) + Color.blue(bp[i])) / 3
+                val n = if (b < 8) 255 else (v * 255 / b).coerceIn(0, 255)
+                sp[i] = Color.rgb(n, n, n)
+            }
+            val out = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+            out.setPixels(sp, 0, w, 0, 0, w, h)
+            out
+        } catch (e: Exception) {
+            src
+        }
+    }
+
+    private fun passes(src: Bitmap): List<Bitmap> {
+        val out = mutableListOf(src)
+        val scaled = scaleUp(src)
+        out.add(toGrayscale(scaled, invert = false))
+        out.add(toGrayscale(scaled, invert = true))
+        out.add(toBinary(scaled))
+        out.add(toBinaryInverted(scaled))
+        val coarse = localNorm(scaled, 0.25f)
+        val fine = localNorm(scaled, 0.08f)
+        out.add(toGrayscale(coarse, invert = false))
+        out.add(toGrayscale(fine, invert = false))
+        out.add(toGrayscale(fine, invert = true))
+        out.add(toBinary(fine))
+        out.add(toBinaryInverted(fine))
+        redTrim(src)?.let { trimmed ->
+            if (trimmed.width < src.width) {
+                val ts = scaleUp(trimmed)
+                out.add(toGrayscale(ts, invert = false))
+                out.add(toGrayscale(ts, invert = true))
+                out.add(toBinary(ts))
+                out.add(toBinaryInverted(ts))
+            }
+        }
+        return out
+    }
+
+    fun glareRatio(src: Bitmap): Float {
+        val w = src.width
+        val h = src.height
+        if (w < 40 || h < 40) return 0f
+        val cw = w / 2
+        val ch = h / 2
+        val x0 = w / 4
+        val y0 = h / 4
+        val px = IntArray(cw * ch)
+        src.getPixels(px, 0, cw, x0, y0, cw, ch)
+        var white = 0
+        for (p in px) {
+            val v = (Color.red(p) + Color.green(p) + Color.blue(p)) / 3
+            if (v >= 250) white++
+        }
+        return white.toFloat() / px.size
+    }
+
+    fun glareHint(src: Bitmap): String? =
+        if (glareRatio(src) > 0.25f)
+            "Сильный блик на стекле — снимите чуть сбоку, чтобы цифры читались"
+        else null
+
+    private fun scaleUp(src: Bitmap): Bitmap {
+        val target = 320
+        if (src.height >= target) return src
+        val k = target.toFloat() / src.height
+        return Bitmap.createScaledBitmap(
+            src,
+            (src.width * k).roundToInt().coerceAtLeast(src.width),
+            target, true
+        )
+    }
+
+    private fun toGrayscale(src: Bitmap, invert: Boolean): Bitmap {
+        val out = Bitmap.createBitmap(src.width, src.height, Bitmap.Config.ARGB_8888)
+        val pixels = IntArray(src.width * src.height)
+        src.getPixels(pixels, 0, src.width, 0, 0, src.width, src.height)
+        val hist = IntArray(256)
+        for (p in pixels) hist[(Color.red(p) + Color.green(p) + Color.blue(p)) / 3]++
+        val clip = pixels.size / 100
+        var mn = 0
+        var acc = 0
+        while (mn < 255 && acc < clip) { acc += hist[mn]; mn++ }
+        var mx = 255
+        acc = 0
+        while (mx > 0 && acc < clip) { acc += hist[mx]; mx-- }
+        if (mx <= mn + 4) { mn = 0; mx = 255 }
+        val range = max(1, mx - mn)
+        for (i in pixels.indices) {
+            val p = pixels[i]
+            var v = (Color.red(p) + Color.green(p) + Color.blue(p)) / 3
+            v = ((v - mn) * 255 / range).coerceIn(0, 255)
+            if (invert) v = 255 - v
+            pixels[i] = Color.rgb(v, v, v)
+        }
+        out.setPixels(pixels, 0, src.width, 0, 0, src.width, src.height)
+        return out
+    }
+
+    private fun histogramOf(src: Bitmap): IntArray {
+        val hist = IntArray(256)
+        val px = IntArray(src.width * src.height)
+        src.getPixels(px, 0, src.width, 0, 0, src.width, src.height)
+        for (p in px) {
+            val v = (Color.red(p) + Color.green(p) + Color.blue(p)) / 3
+            hist[v]++
+        }
+        return hist
+    }
+
+    private fun otsuThreshold(hist: IntArray): Int {
+        val total = hist.sum()
+        var sum = 0.0
+        for (i in 0..255) sum += i * hist[i]
+        var sumB = 0.0
+        var wB = 0
+        var best = 0.0
+        var thr = 127
+        for (t in 0..255) {
+            wB += hist[t]
+            if (wB == 0) continue
+            val wF = total - wB
+            if (wF == 0) break
+            sumB += t.toDouble() * hist[t]
+            val mB = sumB / wB
+            val mF = (sum - sumB) / wF
+            val between = wB.toDouble() * wF.toDouble() * (mB - mF) * (mB - mF)
+            if (between > best) { best = between; thr = t }
+        }
+        return thr
+    }
+
+    private fun segmentThreshold(hist: IntArray): Int {
+        val total = hist.sum()
+        if (total == 0) return 127
+        var sum = 0.0
+        var sum2 = 0.0
+        for (i in 0..255) {
+            val f = hist[i].toDouble()
+            sum += i * f
+            sum2 += i * i * f
+        }
+        val mean = sum / total
+        val std = kotlin.math.sqrt((sum2 / total - mean * mean).coerceAtLeast(0.0))
+        if (std < 60.0) {
+            var acc = 0
+            var p20 = 0
+            for (i in 0..255) {
+                acc += hist[i]
+                if (acc >= total * 0.20) { p20 = i; break }
+            }
+            return (p20 + 12).coerceIn(25, 190)
+        }
+        return otsuThreshold(hist)
+    }
+
+    private fun toBinary(src: Bitmap): Bitmap {
+        val out = Bitmap.createBitmap(src.width, src.height, Bitmap.Config.ARGB_8888)
+        val pixels = IntArray(src.width * src.height)
+        src.getPixels(pixels, 0, src.width, 0, 0, src.width, src.height)
+        val hist = histogramOf(src)
+        val thr = otsuThreshold(hist)
+        val total = pixels.size
+        var mean = 0L
+        for (p in pixels) mean += (Color.red(p) + Color.green(p) + Color.blue(p)) / 3
+        val dark = mean / max(1, total) < 110
+        for (i in pixels.indices) {
+            val p = pixels[i]
+            val v = (Color.red(p) + Color.green(p) + Color.blue(p)) / 3
+            var b = if (v > thr) 255 else 0
+            if (dark) b = 255 - b
+            pixels[i] = Color.rgb(b, b, b)
+        }
+        out.setPixels(pixels, 0, src.width, 0, 0, src.width, src.height)
+        return out
+    }
+
+    private fun toBinaryInverted(src: Bitmap): Bitmap {
+        val out = Bitmap.createBitmap(src.width, src.height, Bitmap.Config.ARGB_8888)
+        val pixels = IntArray(src.width * src.height)
+        src.getPixels(pixels, 0, src.width, 0, 0, src.width, src.height)
+        val hist = histogramOf(src)
+        val thr = otsuThreshold(hist)
+        for (i in pixels.indices) {
+            val p = pixels[i]
+            val v = (Color.red(p) + Color.green(p) + Color.blue(p)) / 3
+            val b = if (v > thr) 0 else 255
+            pixels[i] = Color.rgb(b, b, b)
+        }
+        out.setPixels(pixels, 0, src.width, 0, 0, src.width, src.height)
+        return out
+    }
+
+    private val SEG_MASKS: Map<String, Char> = mapOf(
+        "1111110" to '0',
+        "0110000" to '1',
+        "1101101" to '2',
+        "1111001" to '3',
+        "0110011" to '4',
+        "1011011" to '5',
+        "1011111" to '6',
+        "1110000" to '7',
+        "1111111" to '8',
+        "1111011" to '9'
+    )
+
+    private fun nearestMask(mask: String): Pair<Char, Int>? {
+        var best: Pair<Char, Int>? = null
+        var bestOnes = -1
+        for ((m, d) in SEG_MASKS) {
+            val dist = mask.zip(m).count { (a, b) -> a != b }
+            val ones = m.count { it == '1' }
+            if (best == null || dist < best.second || (dist == best.second && ones > bestOnes)) {
+                best = d to dist
+                bestOnes = ones
+            }
+        }
+        return best
+    }
+
+    private class SegRun(val x0: Int, val x1: Int)
+    private class SegCell(val x0: Int, val x1: Int, val y0: Int, val y1: Int)
+
+    private fun sevenSegmentReads(src: Bitmap): List<Pair<String, Int>> {
+        return try {
+            val targetH = 150
+            val bmp = if (src.height in 1 until targetH) {
+                val k = targetH.toFloat() / src.height
+                Bitmap.createScaledBitmap(
+                    src,
+                    (src.width * k).roundToInt().coerceAtLeast(src.width),
+                    targetH, true
+                )
+            } else src
+            val w = bmp.width
+            val h = bmp.height
+            if (w < 40 || h < 30) return emptyList()
+            val greenless = try { greenBgTrim(bmp) } catch (e: Exception) { bmp }
+            val norm = try { localNorm(greenless, 0.15f) } catch (e: Exception) { greenless }
+            val gray = toGrayscale(norm, invert = false)
+            val hist = histogramOf(gray)
+            val thr = segmentThreshold(hist)
+            val px = IntArray(w * h)
+            gray.getPixels(px, 0, w, 0, 0, w, h)
+            val ink = BooleanArray(w * h)
+            var inkCount = 0
+            for (i in px.indices) {
+                ink[i] = Color.red(px[i]) <= thr
+                if (ink[i]) inkCount++
+            }
+            if (inkCount * 2 > w * h) {
+                for (i in ink.indices) ink[i] = !ink[i]
+                inkCount = w * h - inkCount
+            }
+            if (inkCount < 25) return emptyList()
+            val colInk = IntArray(w)
+            for (x in 0 until w) {
+                for (y in 0 until h) {
+                    if (ink[y * w + x]) colInk[x]++
+                }
+            }
+            val colThr = max(1, h / 60)
+            val runs = mutableListOf<SegRun>()
+            var start = -1
+            var gap = 0
+            for (x in 0 until w) {
+                if (colInk[x] >= colThr) {
+                    if (start < 0) start = x
+                    gap = 0
+                } else if (start >= 0) {
+                    gap++
+                    if (gap > 2) {
+                        runs.add(SegRun(start, x - gap))
+                        start = -1
+                        gap = 0
+                    }
+                }
+            }
+            if (start >= 0) runs.add(SegRun(start, w - 1))
+            if (runs.isEmpty()) return emptyList()
+            val cells = mutableListOf<SegCell>()
+            for (r in runs) {
+                var y0 = h
+                var y1 = -1
+                for (x in r.x0..r.x1) {
+                    for (y in 0 until h) {
+                        if (ink[y * w + x]) {
+                            if (y < y0) y0 = y
+                            if (y > y1) y1 = y
+                        }
+                    }
+                }
+                if (y1 > y0) cells.add(SegCell(r.x0, r.x1, y0, y1))
+            }
+            if (cells.isEmpty()) return emptyList()
+            val maxH = cells.maxOf { it.y1 - it.y0 }
+            if (maxH > h * 0.92) return emptyList()
+            val digitCells = cells.filter { it.y1 - it.y0 >= maxH * 0.55 }
+            if (digitCells.isEmpty()) return emptyList()
+            val maxBottom = digitCells.maxOf { it.y1 }
+            val widths = digitCells.map { it.x1 - it.x0 }.sorted()
+            val medW = widths[widths.size / 2].coerceAtLeast(3)
+            fun frac(c: SegCell, xa: Double, xb: Double, ya: Double, yb: Double): Double {
+                val l = Math.round(c.x0 + (c.x1 - c.x0) * xa).toInt()
+                val r2 = Math.round(c.x0 + (c.x1 - c.x0) * xb).toInt()
+                val t = Math.round(c.y0 + (c.y1 - c.y0) * ya).toInt()
+                val b = Math.round(c.y0 + (c.y1 - c.y0) * yb).toInt()
+                var cnt = 0
+                var tot = 0
+                for (y in t..b) {
+                    if (y < 0 || y >= h) continue
+                    for (x in l..r2) {
+                        if (x < 0 || x >= w) continue
+                        tot++
+                        if (ink[y * w + x]) cnt++
+                    }
+                }
+                return if (tot == 0) 0.0 else cnt.toDouble() / tot
+            }
+            fun isOn(c: SegCell, xa: Double, xb: Double, ya: Double, yb: Double): Boolean =
+                frac(c, xa, xb, ya, yb) >= 0.15
+            val sb = StringBuilder()
+            var digits = 0
+            var fuzzy = 0
+            for (c in cells.sortedBy { it.x0 }) {
+                val ch = c.y1 - c.y0
+                if (ch < maxH * 0.5 && c.y1 >= maxBottom - maxH * 0.2) {
+                    if (digits > 0 && (sb.isEmpty() || sb[sb.length - 1] != '.')) sb.append('.')
+                    continue
+                }
+                if (ch < maxH * 0.55) continue
+                val mask = if ((c.x1 - c.x0) < medW * 0.45) {
+                    "0110000"
+                } else {
+                    buildString {
+                        append(if (isOn(c, 0.28, 0.72, 0.02, 0.26)) '1' else '0')
+                        append(if (isOn(c, 0.66, 0.98, 0.10, 0.48)) '1' else '0')
+                        append(if (isOn(c, 0.66, 0.98, 0.52, 0.90)) '1' else '0')
+                        append(if (isOn(c, 0.28, 0.72, 0.74, 0.98)) '1' else '0')
+                        append(if (isOn(c, 0.02, 0.34, 0.52, 0.90)) '1' else '0')
+                        append(if (isOn(c, 0.02, 0.34, 0.10, 0.48)) '1' else '0')
+                        append(if (isOn(c, 0.28, 0.72, 0.40, 0.60)) '1' else '0')
+                    }
+                }
+                if (SEG_MASKS.containsKey(mask)) {
+                    sb.append(SEG_MASKS[mask]!!)
+                } else {
+                    val near = nearestMask(mask)
+                    if (near == null || near.second > 2) return emptyList()
+                    if (near.second == 2 && fuzzy >= 1) return emptyList()
+                    sb.append(near.first)
+                    fuzzy += near.second
+                }
+                digits++
+            }
+            if (digits == 0) return emptyList()
+            listOf(sb.toString() to fuzzy)
+        } catch (e: Exception) {
+            emptyList()
+        }
+    }
+
+    fun rankedFor(candidates: List<String>, expected: String?, sibling: String?): List<String> {
+        var list = candidates
+        if (list.any { it.length >= 3 }) {
+            val kept = list.filter { it.length >= 3 }
+            if (kept.isNotEmpty()) list = kept
+        }
+        if (!sibling.isNullOrEmpty()) {
+            val sl = sibling.length
+            list = list.sortedByDescending { if (it.length == sl) 1 else 0 }
+        }
+        list = list.sortedByDescending { v ->
+            val longer = list.filter { it != v && it.length > v.length && it.startsWith(v) }
+            if (longer.isEmpty()) {
+                true
+            } else {
+                val glued = longer.any { it.length - v.length in 1..2 && v.toLongOrNull() != null }
+                !glued
+            }
+        }
+        val filtered = list.filter { v ->
+            v.length < 6 || list.none { it.length == 5 && v.startsWith(it) }
+        }
+        if (filtered.isNotEmpty()) list = filtered
+        val exp = expected?.toLongOrNull()
+        if (exp != null && list.isNotEmpty()) {
+            val exact = list.firstOrNull { it.toLongOrNull() == exp }
+            if (exact != null) return listOf(exact) + list.filterNot { it == exact }
+            val tol = maxOf(10L, exp / 200)
+            val near = list.mapNotNull { v -> v.toLongOrNull()?.let { it to v } }
+                .filter { (v, _) -> abs(v - exp) <= tol }
+                .minByOrNull { (v, _) -> abs(v - exp) }
+            if (near != null) return listOf(near.second) + list.filterNot { it == near.second }
+        }
+        return list
+    }
+
+    private val NOISE_TOKENS = setOf(
+        "31818", "31819", "3181", "318", "3200", "3201", "3269", "3034", "3102",
+        "310", "230", "2308", "2303", "145", "102", "201", "2012", "123",
+        "60", "50", "610", "220", "240", "1021", "2021", "1450",
+        "560", "5604", "43200", "432008", "432038", "4012", "72012",
+        "730", "308", "1145", "3431", "1413", "323", "2041"
+    )
+
+    fun isPhantomValue(v: String): Boolean {
+        val d = v.filter { it.isDigit() }
+        if (d.isEmpty()) return false
+        if (d in NOISE_TOKENS) return true
+        return NOISE_TOKENS.any { it.length >= 4 && d.contains(it) }
+    }
+
+    private fun noiseFactor(n: String): Double {
+        if (n in NOISE_TOKENS) return 0.10
+        if (n.length in 3..4 && (n.startsWith("19") || n.startsWith("20"))) return 0.25
+        if (NOISE_TOKENS.any { it.length >= 4 && n.contains(it) }) return 0.20
+        return 1.0
+    }
+
+    private val LABEL_LINE = Regex(
+        "(?i)(гост|меркурий|энергомера|neva|мир|eac|имп|imp|а\\s*=|230\\s*v|50\\s*hz|kw|ce\\s*\\d{2,3})"
+    )
+
+    private fun labelVeto(text: String): Double =
+        if (LABEL_LINE.containsMatchIn(text)) 0.05 else 1.0
+
+    private fun lettersOf(s: String) = s.count { it.isLetter() }
+    private fun digitsCountOf(s: String) = s.count { it.isDigit() }
+
+    private fun cropLine(src: Bitmap, ln: OcrLine): Bitmap? {
+        val padX = src.width / 20
+        val padY = src.height / 20
+        val l = max(0, (ln.lFrac * src.width).roundToInt() - padX)
+        val t = max(0, (ln.tFrac * src.height).roundToInt() - padY)
+        val r = min(src.width, (ln.rFrac * src.width).roundToInt() + padX)
+        val b = min(src.height, (ln.bFrac * src.height).roundToInt() + padY)
+        if (r - l < 10 || b - t < 6) return null
+        return Bitmap.createBitmap(src, l, t, r - l, b - t)
+    }
+
+    private fun scaleTo(src: Bitmap, targetH: Int): Bitmap {
+        if (src.height >= targetH || src.height <= 0) return src
+        val k = targetH.toFloat() / src.height
+        return Bitmap.createScaledBitmap(
+            src,
+            (src.width * k).roundToInt().coerceAtLeast(src.width),
+            targetH, true
+        )
+    }
+
+    suspend fun recognize(
+        src: Bitmap,
+        expected: String? = null,
+        sibling: String? = null
+    ): OcrOutput = withContext(Dispatchers.IO) {
+        val acc = LinkedHashMap<String, Double>()
+        val seen = HashMap<String, Int>()
+
+        fun add(n: String, score: Double) {
+            if (!isValidReading(n)) return
+            val w = score * noiseFactor(n)
+            if (w > (acc[n] ?: 0.0)) acc[n] = w
+            seen[n] = (seen[n] ?: 0) + 1
+        }
+
+        fun addSeg(s: String, w: Double) {
+            val ip = s.takeWhile { it.isDigit() }
+            if (!isValidReading(ip)) return
+            val base = when {
+                ip.length in 4..5 -> 150.0
+                ip.length == 6 -> 120.0
+                ip.length == 3 -> 90.0
+                ip.length == 2 -> 60.0
+                else -> 30.0
+            }
+            add(ip, base * w)
+        }
+
+        fun scoreNumbers(text: String, lineW: Double, cyFrac: Float, hFrac: Float) {
+            val letters = lettersOf(text)
+            val digitCount = digitsCountOf(text)
+            val letterMul = if (letters >= 3 && letters > digitCount) 0.3 else 1.0
+            val mul = lineW * letterMul * labelVeto(text)
+            val allNums = validNumbers(text)
+            allNums.forEach { num ->
+                val base = when (num.length) {
+                    in 4..5 -> 55.0
+                    6 -> 45.0
+                    3 -> 30.0
+                    2 -> 15.0
+                    else -> 6.0
+                }
+                val topBonus = (1.0 - cyFrac) * 20.0
+                val hBonus = (hFrac.coerceAtMost(0.25f) / 0.25f) * 15.0
+                val prefix1 = num.dropLast(1)
+                val prefix2 = num.dropLast(2)
+                val hasFraction = text.contains(',') || text.contains('.')
+                val looksGlued = num.length in 4..6 && (
+                    allNums.any { it == prefix1 } ||
+                    allNums.any { it == prefix2 } ||
+                    (hasFraction && num.length >= 5) ||
+                    (num.endsWith("0") && prefix1.toLongOrNull()?.let { it in 1..MAX_READING } == true)
+                )
+                val gluedMul = if (looksGlued) 0.6 else 1.0
+                add(num, (base + topBonus + hBonus) * mul * gluedMul)
+            }
+        }
+
+        fun addSegReads(reads: List<Pair<String, Int>>, wMul: Double) {
+            val prefixes = reads.map { it.first.takeWhile { c -> c.isDigit() } }
+            reads.forEach { (s, fuzzy) ->
+                val ip = s.takeWhile { it.isDigit() }
+                val glued = ip.length == 6 && prefixes.any { it.length == 5 && ip.startsWith(it) }
+                if (!glued) addSeg(s, (wMul - 0.2 * fuzzy).coerceAtLeast(0.1))
+            }
+        }
+
+        passes(src).forEach { bmp ->
+            val lines = recognizeLines(bmp)
+            lines.forEach { ln ->
+                scoreNumbers(ln.text, 0.5, ln.cyFrac, ln.hFrac)
+            }
+            addSegReads(sevenSegmentReads(bmp), 1.0)
+            val joinedText = lines.joinToString(" ") { it.text }
+            if (joinedText.none { it.isLetter() }) {
+                validNumbers(joinedText).forEach { j -> add(j, 20.0) }
+            }
+        }
+
+        val grayFull = toGrayscale(scaleUp(src), invert = false)
+        val frameLines = recognizeLines(grayFull)
+        frameLines.forEach { ln ->
+            val crop = cropLine(src, ln) ?: return@forEach
+            val cs = scaleTo(crop, 150)
+            listOf(
+                toGrayscale(cs, invert = false),
+                toGrayscale(cs, invert = true),
+                toBinary(cs)
+            ).forEach { pass ->
+                recognizeLines(pass).forEach { sub ->
+                    scoreNumbers(sub.text, 1.2, sub.cyFrac, sub.hFrac)
+                }
+                addSegReads(sevenSegmentReads(pass), 1.2)
+            }
+        }
+
+        expected?.takeIf { isValidReading(it) }?.let { e ->
+            if (!acc.containsKey(e)) acc[e] = 220.0
+        }
+
+        val entries = acc.entries
+            .map { (k, v) -> k to v + 4.0 * ((seen[k] ?: 1) - 1).coerceAtMost(3) }
+            .sortedByDescending { it.second }
+        val candidates = LinkedHashSet<String>()
+        val scoreList = mutableListOf<Double>()
+        if (entries.any { it.first.length >= 4 }) {
+            entries.filter { it.first.length > 2 }.forEach {
+                candidates.add(it.first); scoreList.add(it.second)
+            }
+        } else {
+            entries.forEach {
+                candidates.add(it.first); scoreList.add(it.second)
+            }
+        }
+        OcrOutput(candidates.firstOrNull(), candidates.toList(), scoreList)
+    }
+
+    private class DigitLine(val rect: android.graphics.Rect, val digits: Int, val text: String) {
+        val weight: Int get() = min(digits, 6)
+    }
+
+    private val LABEL_YEAR = Regex("^(19|20)\\d{2}$")
+
+    private fun isLabelNumber(d: String): Boolean {
+        if (d in NOISE_TOKENS) return true
+        if (d.length >= 4 && NOISE_TOKENS.any { it.length >= 4 && d.contains(it) }) return true
+        return LABEL_YEAR.matches(d)
+    }
+
+    suspend fun detectZone(src: Bitmap): android.graphics.Rect? = withContext(Dispatchers.IO) {
+        val base = if (max(src.width, src.height) > 1600) {
+            val k = 1600f / max(src.width, src.height)
+            Bitmap.createScaledBitmap(
+                src, (src.width * k).roundToInt(), (src.height * k).roundToInt(), true
+            )
+        } else src
+
+        redTrim(base)?.let { trimmed ->
+            val bandTop = (trimmed.height * 0.20f).roundToInt()
+            val bandBottom = (trimmed.height * 0.80f).roundToInt()
+            return@withContext android.graphics.Rect(0, bandTop, trimmed.width, bandBottom)
+        }
+
+        val cands = mutableListOf<Pair<android.graphics.Rect, Int>>()
+        suspend fun addMl(bmp: Bitmap) {
+            detectZoneOn(bmp)?.let { cands.add(it) }
+        }
+        addMl(base)
+        addMl(invertedForZone(base))
+        addMl(toBinary(base))
+        sevenSegmentZone(base)?.let { cands.add(it to -1) }
+        sevenSegmentZone(toBinary(base))?.let { cands.add(it to -1) }
+        if (cands.isEmpty()) {
+            findSegmentBand(base) ?: android.graphics.Rect(0, 0, base.width, (base.height * 0.66f).roundToInt())
+        } else {
+            cands.maxByOrNull { (r, ml) ->
+                val digits = segDigitsOf(base, r)
+                val noisy = isLabelRect(base, r)
+                if (ml < 0) 100.0 + digits * 10.0 - (if (noisy) 50.0 else 0.0)
+                else ml * 10.0 + digits * 10.0 - (if (noisy) 50.0 else 0.0)
+            }!!.first
+        }
+    }
+
+    private fun findSegmentBand(src: Bitmap): android.graphics.Rect? {
+        val bands = listOf(0.20f..0.45f, 0.30f..0.55f, 0.40f..0.65f, 0.50f..0.75f)
+        var best: android.graphics.Rect? = null
+        var bestCount = 0
+        for (band in bands) {
+            val y0 = (src.height * band.start).roundToInt().coerceAtLeast(0)
+            val y1 = (src.height * band.endInclusive).roundToInt().coerceAtMost(src.height)
+            if (y1 - y0 < 20) continue
+            val crop = Bitmap.createBitmap(src, 0, y0, src.width, y1 - y0)
+            val cnt = sevenSegmentReads(crop).sumOf { (s, _) -> s.count { it.isDigit() } }
+            if (cnt > bestCount) {
+                bestCount = cnt
+                best = android.graphics.Rect(0, y0, src.width, y1)
+            }
+        }
+        return if (bestCount >= 2) best else null
+    }
+
+    private fun isLabelRect(src: Bitmap, r: android.graphics.Rect): Boolean {
+        return try {
+            val x = r.left.coerceIn(0, src.width - 2)
+            val y = r.top.coerceIn(0, src.height - 2)
+            val w = min(r.width(), src.width - x).coerceAtLeast(2)
+            val h = min(r.height(), src.height - y).coerceAtLeast(2)
+            val crop = Bitmap.createBitmap(src, x, y, w, h)
+            val seg = sevenSegmentReads(crop).sumOf { (s, _) -> s.count { it.isDigit() } }
+            if (seg >= 3) return false
+            y > src.height * 0.6f
+        } catch (e: Exception) {
+            false
+        }
+    }
+
+    private fun segDigitsOf(src: Bitmap, r: android.graphics.Rect): Int {
+        return try {
+            val x = r.left.coerceIn(0, src.width - 2)
+            val y = r.top.coerceIn(0, src.height - 2)
+            val w = min(r.width(), src.width - x).coerceAtLeast(2)
+            val h = min(r.height(), src.height - y).coerceAtLeast(2)
+            val crop = Bitmap.createBitmap(src, x, y, w, h)
+            sevenSegmentReads(crop).sumOf { (s, _) -> s.count { it.isDigit() } }
+        } catch (e: Exception) {
+            0
+        }
+    }
+
+    private suspend fun detectZoneOn(src: Bitmap): Pair<android.graphics.Rect, Int>? = withContext(Dispatchers.IO) {
+        try {
+            val image = InputImage.fromBitmap(src, 0)
+            val res = recognizer.process(image).await()
+            val lines = mutableListOf<DigitLine>()
+            res.textBlocks.forEach { block ->
+                block.lines.forEach { line ->
+                    val t = line.text
+                    val bb = line.boundingBox ?: return@forEach
+                    val d = digitsOf(t)
+                    if (d.length < 3 || bb.height() < src.height * 0.015) return@forEach
+                    if (t.count { it.isLetter() } >= 3) return@forEach
+                    if (LABEL_LINE.containsMatchIn(t)) return@forEach
+                    if (Regex("\\d{7,}").containsMatchIn(t)) return@forEach
+                    if (isLabelNumber(d)) return@forEach
+                    lines.add(DigitLine(bb, d.length, t))
+                }
+            }
+            if (lines.isEmpty()) return@withContext null
+            lines.sortBy { it.rect.top }
+            val clusters = mutableListOf<MutableList<DigitLine>>()
+            lines.forEach { ln ->
+                val cur = clusters.lastOrNull()
+                val avgH = cur?.map { it.rect.height() }?.average() ?: 0.0
+                if (cur != null &&
+                    ln.rect.top - cur.last().rect.bottom < 1.2 * max(avgH, ln.rect.height().toDouble())
+                ) {
+                    cur.add(ln)
+                } else {
+                    clusters.add(mutableListOf(ln))
+                }
+            }
+            val bestCluster = clusters
+                .maxByOrNull { cl ->
+                    val digitSum = cl.sumOf { it.weight }
+                    val letterPenalty = cl.count { it.text.any { c -> c.isLetter() } } * 3
+                    val avgY = cl.map { (it.rect.top + it.rect.bottom) / 2.0 }.average() / src.height
+                    (digitSum - letterPenalty) * (1.3 - avgY)
+                } ?: return@withContext null
+            var l = bestCluster.minOf { it.rect.left }
+            var t = bestCluster.minOf { it.rect.top }
+            var r = bestCluster.maxOf { it.rect.right }
+            var b = bestCluster.maxOf { it.rect.bottom }
+            var weight = bestCluster.sumOf { it.weight }
+            if ((r - l) > src.width * 0.85 || (b - t) > src.height * 0.85) {
+                val single = bestCluster.maxByOrNull { it.weight } ?: return@withContext null
+                l = single.rect.left
+                t = single.rect.top
+                r = single.rect.right
+                b = single.rect.bottom
+                weight = single.weight
+            }
+            val dw = ((r - l) * 0.15).roundToInt()
+            val dhTop = ((b - t) * 0.35).roundToInt().coerceAtLeast(src.height / 25)
+            val dhBottom = ((b - t) * 0.15).roundToInt().coerceAtLeast(src.height / 40)
+            android.graphics.Rect(
+                max(0, l - dw),
+                max(0, t - dhTop),
+                min(src.width, r + dw),
+                min(src.height, b + dhBottom)
+            ) to weight
+        } catch (e: Exception) {
+            null
+        }
+    }
+
+    private fun sevenSegmentZone(src: Bitmap): android.graphics.Rect? {
+        return try {
+            val w = src.width
+            val h = src.height
+            if (w < 40 || h < 30) return null
+            val greenless = try { greenBgTrim(src) } catch (e: Exception) { src }
+            val norm = try { localNorm(greenless, 0.15f) } catch (e: Exception) { greenless }
+            val gray = toGrayscale(norm, invert = false)
+            val thr = segmentThreshold(histogramOf(gray))
+            val px = IntArray(w * h)
+            gray.getPixels(px, 0, w, 0, 0, w, h)
+            val ink = BooleanArray(w * h)
+            var inkCount = 0
+            for (i in px.indices) {
+                ink[i] = Color.red(px[i]) <= thr
+                if (ink[i]) inkCount++
+            }
+            if (inkCount * 2 > w * h) {
+                for (i in ink.indices) ink[i] = !ink[i]
+                inkCount = w * h - inkCount
+            }
+            if (inkCount < 25) return null
+            val colInk = IntArray(w)
+            for (x in 0 until w) {
+                for (y in 0 until h) {
+                    if (ink[y * w + x]) colInk[x]++
+                }
+            }
+            val colThr = max(1, h / 60)
+            val runs = mutableListOf<SegRun>()
+            var start = -1
+            var gap = 0
+            for (x in 0 until w) {
+                if (colInk[x] >= colThr) {
+                    if (start < 0) start = x
+                    gap = 0
+                } else if (start >= 0) {
+                    gap++
+                    if (gap > 2) {
+                        runs.add(SegRun(start, x - gap))
+                        start = -1
+                        gap = 0
+                    }
+                }
+            }
+            if (start >= 0) runs.add(SegRun(start, w - 1))
+            if (runs.isEmpty()) return null
+            val cells = mutableListOf<SegCell>()
+            for (r in runs) {
+                var y0 = h
+                var y1 = -1
+                for (x in r.x0..r.x1) {
+                    for (y in 0 until h) {
+                        if (ink[y * w + x]) {
+                            if (y < y0) y0 = y
+                            if (y > y1) y1 = y
+                        }
+                    }
+                }
+                if (y1 > y0) cells.add(SegCell(r.x0, r.x1, y0, y1))
+            }
+            if (cells.isEmpty()) return null
+            val maxH = cells.maxOf { it.y1 - it.y0 }
+            if (maxH > h * 0.92) return null
+            val digitCells = cells.filter { it.y1 - it.y0 >= maxH * 0.55 }
+            if (digitCells.size < 2 || digitCells.size > 10) return null
+            val widths = digitCells.map { it.x1 - it.x0 }.sorted()
+            val medW = widths[widths.size / 2].coerceAtLeast(3)
+            fun frac(c: SegCell, xa: Double, xb: Double, ya: Double, yb: Double): Double {
+                val l = Math.round(c.x0 + (c.x1 - c.x0) * xa).toInt()
+                val r2 = Math.round(c.x0 + (c.x1 - c.x0) * xb).toInt()
+                val t = Math.round(c.y0 + (c.y1 - c.y0) * ya).toInt()
+                val b = Math.round(c.y0 + (c.y1 - c.y0) * yb).toInt()
+                var cnt = 0
+                var tot = 0
+                for (y in t..b) {
+                    if (y < 0 || y >= h) continue
+                    for (x in l..r2) {
+                        if (x < 0 || x >= w) continue
+                        tot++
+                        if (ink[y * w + x]) cnt++
+                    }
+                }
+                return if (tot == 0) 0.0 else cnt.toDouble() / tot
+            }
+            fun isOn(c: SegCell, xa: Double, xb: Double, ya: Double, yb: Double): Boolean =
+                frac(c, xa, xb, ya, yb) >= 0.15
+            fun maskOf(c: SegCell): String? {
+                if ((c.x1 - c.x0) < medW * 0.45) return "0110000"
+                val m = buildString {
+                    append(if (isOn(c, 0.28, 0.72, 0.02, 0.26)) '1' else '0')
+                    append(if (isOn(c, 0.66, 0.98, 0.10, 0.48)) '1' else '0')
+                    append(if (isOn(c, 0.66, 0.98, 0.52, 0.90)) '1' else '0')
+                    append(if (isOn(c, 0.28, 0.72, 0.74, 0.98)) '1' else '0')
+                    append(if (isOn(c, 0.02, 0.34, 0.52, 0.90)) '1' else '0')
+                    append(if (isOn(c, 0.02, 0.34, 0.10, 0.48)) '1' else '0')
+                    append(if (isOn(c, 0.28, 0.72, 0.40, 0.60)) '1' else '0')
+                }
+                return if (SEG_MASKS.containsKey(m)) m else null
+            }
+            val valid = digitCells.mapNotNull { c -> maskOf(c)?.let { c } }
+            if (valid.size < 2) return null
+            val l = valid.minOf { it.x0 }
+            val r = valid.maxOf { it.x1 }
+            val t = valid.minOf { it.y0 }
+            val b = valid.maxOf { it.y1 }
+            val dw = ((r - l) * 0.15).roundToInt()
+            val dh = ((b - t) * 0.60).roundToInt().coerceAtLeast(h / 17)
+            android.graphics.Rect(
+                max(0, l - dw),
+                max(0, t - dh),
+                min(w, r + dw),
+                min(h, b + dh)
+            )
+        } catch (e: Exception) {
+            null
+        }
+    }
+
+    private fun invertedForZone(src: Bitmap): Bitmap {
+        val out = Bitmap.createBitmap(src.width, src.height, Bitmap.Config.ARGB_8888)
+        val pixels = IntArray(src.width * src.height)
+        src.getPixels(pixels, 0, src.width, 0, 0, src.width, src.height)
+        for (i in pixels.indices) {
+            val p = pixels[i]
+            pixels[i] = Color.rgb(
+                255 - Color.red(p),
+                255 - Color.green(p),
+                255 - Color.blue(p)
+            )
+        }
+        out.setPixels(pixels, 0, src.width, 0, 0, src.width, src.height)
+        return out
+    }
+
+    fun displayTypeOf(crop: Bitmap): String {
+        return try {
+            val seg = sevenSegmentReads(crop).sumOf { (s, _) -> s.count { it.isDigit() } }
+            if (seg >= 2) return "LCD"
+            val r = redTrim(crop)
+            if (r != null && r.width > crop.width * 0.5) return "DRUM"
+            "UNKNOWN"
+        } catch (e: Exception) {
+            "UNKNOWN"
+        }
+    }
+
+    fun blurScoreOf(crop: Bitmap): Float {
+        return try {
+            val w = 64
+            val h = max(1, (crop.height * w / crop.width.coerceAtLeast(1)))
+            val small = Bitmap.createScaledBitmap(crop, w, h, true)
+            val px = IntArray(w * h)
+            small.getPixels(px, 0, w, 0, 0, w, h)
+            var sum = 0.0
+            var cnt = 0
+            for (y in 1 until h - 1) {
+                for (x in 1 until w - 1) {
+                    val c = (Color.red(px[y * w + x]) + Color.green(px[y * w + x]) + Color.blue(px[y * w + x])) / 3
+                    val l = (Color.red(px[y * w + x - 1]) + Color.green(px[y * w + x - 1]) + Color.blue(px[y * w + x - 1])) / 3
+                    val r = (Color.red(px[y * w + x + 1]) + Color.green(px[y * w + x + 1]) + Color.blue(px[y * w + x + 1])) / 3
+                    val u = (Color.red(px[(y - 1) * w + x]) + Color.green(px[(y - 1) * w + x]) + Color.blue(px[(y - 1) * w + x])) / 3
+                    val d = (Color.red(px[(y + 1) * w + x]) + Color.green(px[(y + 1) * w + x]) + Color.blue(px[(y + 1) * w + x])) / 3
+                    sum += (4 * c - l - r - u - d) * (4 * c - l - r - u - d)
+                    cnt++
+                }
+            }
+            if (cnt == 0) 0f else (sum / cnt).toFloat()
+        } catch (e: Exception) {
+            0f
+        }
+    }
+
+    fun brightnessOf(crop: Bitmap): Float {
+        return try {
+            val px = IntArray(crop.width * crop.height)
+            crop.getPixels(px, 0, crop.width, 0, 0, crop.width, crop.height)
+            var sum = 0L
+            for (p in px) sum += (Color.red(p) + Color.green(p) + Color.blue(p)) / 3
+            if (px.isEmpty()) 0f else (sum.toFloat() / px.size)
+        } catch (e: Exception) {
+            0f
         }
     }
 }
