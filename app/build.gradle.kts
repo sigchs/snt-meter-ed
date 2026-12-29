@@ -5,7 +5,8 @@ plugins {
 
 android {
     namespace = "ru.snt.meter"
-    compileSdk = 
+    compileSdk = 34
+
     defaultConfig {
         applicationId = "ru.snt.meter"
         minSdk = 26
@@ -14,23 +15,26 @@ android {
         versionName = "1.34"
     }
 
+    buildTypes {
+        release {
+            isMinifyEnabled = false
+        }
+    }
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
     }
-
     kotlinOptions {
         jvmTarget = "17"
     }
-
-    buildTypes {
-        release {
-            isMinifyEnabled = false
-            proguardFiles(
-                getDefaultProguardFile("proguard-android-optimize.txt"),
-                "proguard-rules.pro"
-            )
-        }
+    buildFeatures {
+        compose = true
+    }
+    composeOptions {
+        kotlinCompilerExtensionVersion = "1.5.14"
+    }
+    packaging {
+        resources.excludes += "/META-INF/{AL2.0,LGPL2.1}"
     }
 }
 
@@ -54,4 +58,6 @@ dependencies {
 
     implementation("com.google.mlkit:text-recognition:16.0.0")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-play-services:1.8.0")
+
+    implementation("org.tensorflow:tensorflow-lite:2.14.0")
 }
