@@ -9,7 +9,7 @@ android {
 
     defaultConfig {
         = "ru.snt.meter"
-        minSdk = 26
+        minSdk = 
         targetSdk = 34
         versionCode = 34
         versionName = "1.34"
