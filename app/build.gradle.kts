@@ -5,8 +5,7 @@ plugins {
 
 android {
     namespace = "ru.snt.meter"
-    compileSdk = 34
-
+    compileSdk = 
     defaultConfig {
         applicationId = "ru.snt.meter"
         minSdk = 26
