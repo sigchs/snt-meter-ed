@@ -5,7 +5,7 @@ import android.widget.Toast
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.padding
+import androidx.compose.ndation.layout.padding
 import androidx.compose.foundation.layout.Column
 import androidx.compose.ui.
 import androidx.compose.ui.t.dp
