@@ -8,7 +8,7 @@ android {
     compileSdk = 34
 
     defaultConfig {
-        applicationId = "ru.snt.meter"
+        = "ru.snt.meter"
         minSdk = 26
         targetSdk = 34
         versionCode = 34
