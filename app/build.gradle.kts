@@ -9,7 +9,7 @@ android {
     // ВОТ ЭТИ ДВА БЛОКА — ПРИВОДИМ К 17:
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
-        targetCompatibility = JavaVersion.VERSION_17
+        ity = JavaVersion.VERSION_17
     
 
     kotlinOptions {
