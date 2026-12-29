@@ -765,7 +765,10 @@ object OcrEngine {
             lines.forEach { ln ->
                 scoreNumbers(ln.text, 0.5, ln.cyFrac, ln.hFrac)
             }
-            if (!isDrum) addSegReads(sevenSegmentReads(bmp), 1.0)
+            if (!isDrum) {
+                addSegReads(sevenSegmentReads(bmp), 1.0)
+                OcrCnn.recognize(bmp)?.let { (s, conf) -> add(s, 150.0 * conf) }
+            }
             val joinedText = lines.joinToString(" ") { it.text }
             if (joinedText.none { it.isLetter() }) {
                 validNumbers(joinedText).forEach { j -> add(j, 20.0) }
@@ -785,7 +788,10 @@ object OcrEngine {
                 recognizeLines(pass).forEach { sub ->
                     scoreNumbers(sub.text, 1.2, sub.cyFrac, sub.hFrac)
                 }
-                if (!isDrum) addSegReads(sevenSegmentReads(pass), 1.2)
+                if (!isDrum) {
+                    addSegReads(sevenSegmentReads(pass), 1.2)
+                    OcrCnn.recognize(cs)?.let { (s, conf) -> add(s, 150.0 * conf) }
+                }
             }
         }
 
