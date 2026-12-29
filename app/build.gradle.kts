@@ -7,7 +7,7 @@ android {
     namespace = "ru.snt.meter"
     compileSdk = 35
 
-    defaultConfig {
+    
          = "ru.snt.meter"
         minSdk = 24
         targetSdk = 35
