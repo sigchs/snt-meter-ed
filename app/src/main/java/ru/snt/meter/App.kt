@@ -83,7 +83,10 @@ private fun AppBody() {
     val current = backStack.last()
     var sumDiff by remember { mutableStateOf<Pair<Long, Long>?>(null) }
 
-    LaunchedEffect(Unit) { Repo.cleanup(context) }
+    LaunchedEffect(Unit) {
+        Repo.cleanup(context)
+        withContext(Dispatchers.IO) { OcrCnn.init(context) }
+    }
 
     suspend fun autoCropOf(file: java.io.File): android.graphics.Bitmap? =
         withContext(Dispatchers.IO) {
